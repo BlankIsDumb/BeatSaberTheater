@@ -13,6 +13,7 @@ using BeatSaberMarkupLanguage.Components;
 using BeatSaberMarkupLanguage.GameplaySetup;
 using BeatSaberMarkupLanguage.Parser;
 using BeatSaberTheater.Download;
+using BeatSaberTheater.Library;
 using BeatSaberTheater.Playback;
 using BeatSaberTheater.Services;
 using BeatSaberTheater.Settings;
@@ -20,6 +21,7 @@ using BeatSaberTheater.Sync;
 using BeatSaberTheater.Util;
 using BeatSaberTheater.Video;
 using BeatSaberTheater.Video.Config;
+using BeatSaberTheater.Video.Selection;
 using HMUI;
 using JetBrains.Annotations;
 using SongCore.Data;
@@ -34,6 +36,9 @@ namespace BeatSaberTheater.VideoMenu;
 
 public class VideoMenuUI : IInitializable, IDisposable
 {
+    // The blue the menu already uses for the offset being tried in the Auto sync popup (#00BEFF)
+    private static readonly Color OwnVideoBlue = new(0f, 190f / 255f, 1f);
+
     private const float MinPlaybackSpeed = 0.25f;
     private const float MaxPlaybackSpeed = 2f;
 
@@ -113,17 +118,17 @@ public class VideoMenuUI : IInitializable, IDisposable
     [UIValue("customize-offset")]
     public bool CustomizeOffset
     {
-        get => _currentVideo != null && (!_currentVideo.IsOfficialConfig ||
-                                         _currentVideo.userSettings?.customOffset == true);
+        get => _currentVideo != null &&
+               ((!_currentVideo.IsOfficialConfig && _currentVideo.Kind != ConfigKind.Mapper) ||
+                _currentVideo.userSettings?.customOffset == true);
         set
         {
             if (_currentVideo == null || !value) return;
 
             _currentVideo.userSettings ??= new UserSettings();
             _currentVideo.userSettings.customOffset = true;
-            _currentVideo.userSettings.originalOffset = _currentVideo.offset;
-            _currentVideo.userSettings.originalPlaybackSpeed = _currentVideo.PlaybackSpeed;
-            _currentVideo.NeedsToSave = true;
+            RecordOriginalSync(_currentVideo);
+            SaveSync();
             _customizeOffsetToggle.SetActive(false);
             _offsetControls.SetActive(true);
             UpdateRevertOffsetButton();
@@ -144,8 +149,8 @@ public class VideoMenuUI : IInitializable, IDisposable
             if (Mathf.Approximately(speed, ClampSpeed(_currentVideo.PlaybackSpeed))) return;
 
             RecordOriginalSync(_currentVideo);
-            _currentVideo.playbackSpeed = Mathf.Approximately(speed, 1f) ? null : speed;
-            _currentVideo.NeedsToSave = true;
+            _currentVideo.playbackSpeed = speed;
+            SaveSync();
             _loggingService.Info($"Playback speed set to {speed:0.00}x");
             _playbackManager.ApplyPlaybackSpeed();
             UpdateOffsetControls();
@@ -160,7 +165,6 @@ public class VideoMenuUI : IInitializable, IDisposable
     private bool _videoMenuInitialized;
 
     private BeatmapLevel? _currentLevel;
-    private bool _currentLevelIsPlaylistSong;
     private SongData? _extraSongData;
     private SongData.DifficultyData? _difficultyData;
     private VideoConfig? _currentVideo;
@@ -186,20 +190,30 @@ public class VideoMenuUI : IInitializable, IDisposable
 
     private readonly TheaterCoroutineStarter _coroutineStarter;
     private readonly DisplaySettings _displaySettings;
-    private readonly DownloadService _downloadService;
+    private readonly DownloadRegistry _registry;
+    private readonly VideoSelectionService _selectionService;
     private readonly SearchService _searchService;
     private readonly VideoLoader _videoLoader;
 
     private readonly List<YTResult> _searchResults = [];
+    private readonly List<YTResult> _rowResults = [];
+    private int _searchGeneration;
+    private bool _searchSaveFailed;
+    private DeleteVideoTicket? _deleteTicket;
+    private HoverHint? _deleteVideoHint;
+    private HoverHint? _deleteConfigHint;
+    private int? _trashWipGeneration;
+    private Image? _deleteVideoUnderline;
 
     internal VideoMenuUI(TheaterCoroutineStarter coroutineStarter, DisplaySettings displaySettings,
-        DownloadService downloadService, GameplaySetup gameplaySetup, LoggingService loggingService,
+        DownloadRegistry registry, VideoSelectionService selectionService, GameplaySetup gameplaySetup, LoggingService loggingService,
         PlaybackManager playbackManager, PluginConfig config, SearchService searchService, VideoLoader videoLoader)
     {
         _config = config;
         _coroutineStarter = coroutineStarter;
         _displaySettings = displaySettings;
-        _downloadService = downloadService;
+        _registry = registry;
+        _selectionService = selectionService;
         _gameplaySetup = gameplaySetup;
         _loggingService = loggingService;
         _playbackManager = playbackManager;
@@ -244,6 +258,9 @@ public class VideoMenuUI : IInitializable, IDisposable
         titleLayout.flexibleWidth = 0f;
 
         _searchKeyboard.ClearOnOpen = false;
+        _deleteVideoHint = _deleteVideoButton.GetComponent<HoverHint>();
+        _deleteConfigHint = _deleteButton.GetComponent<HoverHint>();
+        _deleteVideoUnderline = _deleteVideoButton.transform.Find("Underline")?.GetComponent<Image>();
 
         _autoSyncRowControls =
         [
@@ -265,12 +282,13 @@ public class VideoMenuUI : IInitializable, IDisposable
 
         _searchService.SearchProgress += SearchProgress;
         _searchService.SearchFinished += SearchFinished;
-        _downloadService.DownloadProgress += OnDownloadProgress;
-        _downloadService.DownloadFinished += OnDownloadFinished;
-        VideoLoader.ConfigChanged += OnConfigChanged;
+        _selectionService.Changed += OnSelectionChanged;
+        _playbackManager.PlaybackError += SetupLevelDetailView;
+        _selectionService.BeforeVideoDelete += RetireForVideoDelete;
+        _selectionService.VideoDeleteFailed += ShowStatusError;
         _displaySettings.TheaterEnabledChanged += OnTheaterEnabledChanged;
 
-        if (!_downloadService.LibrariesAvailable())
+        if (!_registry.LibrariesAvailable())
             _loggingService.Warn(
                 $"One or more of the libraries are missing. Downloading videos will not work. To fix this, reinstall Theater and make sure yt-dlp and ffmpeg are in the Theater Libs folder, which is located at {TheaterFileHelpers.TheaterLibsPath}.");
     }
@@ -280,6 +298,15 @@ public class VideoMenuUI : IInitializable, IDisposable
         CancelAutoSync();
         _gameplaySetup.RemoveTab("Theater");
         _displaySettings.TheaterEnabledChanged -= OnTheaterEnabledChanged;
+        _selectionService.Changed -= OnSelectionChanged;
+        _playbackManager.PlaybackError -= SetupLevelDetailView;
+        _selectionService.BeforeVideoDelete -= RetireForVideoDelete;
+        _selectionService.VideoDeleteFailed -= ShowStatusError;
+        Events.LevelSelected -= OnLevelSelected;
+        Events.DifficultySelected -= OnDifficultySelected;
+        _searchService.SearchProgress -= SearchProgress;
+        _searchService.SearchFinished -= SearchFinished;
+        _searchService.StopSearch();
     }
 
     public void CreateStatusListener()
@@ -315,7 +342,7 @@ public class VideoMenuUI : IInitializable, IDisposable
             return;
         }
 
-        if (!_downloadService.LibrariesAvailable())
+        if (!_registry.LibrariesAvailable())
         {
             _noVideoText.text =
                 "Libraries not found. Please reinstall Theater.\r\nMake sure you unzip the files from the Libs folder into 'Beat Saber\\Libs'.";
@@ -339,69 +366,61 @@ public class VideoMenuUI : IInitializable, IDisposable
         _noVideoText.text = "No video configured";
     }
 
-    private void OnDownloadProgress(VideoConfig videoConfig)
-    {
-        UpdateStatusText(videoConfig);
-        SetupLevelDetailView(videoConfig);
-    }
-
     public void SetButtonState(bool state)
     {
-        _previewButton.interactable = state;
-        _deleteButton.interactable = state;
-        _deleteVideoButton.interactable = state;
+        var trashable = _currentVideo?.Kind is ConfigKind.User or ConfigKind.Authoring;
+        _deleteButton.interactable = state && trashable;
+        _deleteButton.gameObject.SetActive(trashable);
+        if (_deleteConfigHint != null)
+            _deleteConfigHint.text = _currentVideo?.Kind == ConfigKind.Authoring
+                ? "Delete this WIP map's video config file. The video file is kept."
+                : "Remove your video settings for this map. The video file is kept.";
         _searchButton.gameObject.SetActive(_currentLevel != null &&
                                            !VideoLoader.IsDlcSong(_currentLevel) &&
-                                           _downloadService.LibrariesAvailable());
+                                           _registry.LibrariesAvailable());
         _previewButtonText.text = _playbackManager.IsPreviewPlaying ? "Stop preview" : "Preview";
         UpdateAutoSyncButton();
+        UpdateMediaButtons(state);
 
-        if (_currentLevel != null && VideoLoader.IsDlcSong(_currentLevel) && _downloadService.LibrariesAvailable())
+        if (_currentLevel != null && VideoLoader.IsDlcSong(_currentLevel) && _registry.LibrariesAvailable())
             CheckEntitlementAndEnableSearch(_currentLevel).LogErrors(_loggingService, "Entitlement check");
+    }
 
-        if (_currentVideo == null) return;
+    private void UpdateMediaButtons(bool enabled)
+    {
+        var resolution = _currentVideo?.Resolution;
+        var state = resolution?.State ?? ResolveState.None;
+        var playableFile = state == ResolveState.Present;
+        var managed = playableFile && resolution?.Owner is MediaOwner.Library or MediaOwner.TheaterLegacy;
+        var downloading = state == ResolveState.Downloading;
+        var canDownload = state == ResolveState.Missing && _registry.LibrariesAvailable();
 
-        //Hide delete config button for mapper-made configs
-        var officialConfig = _currentVideo.configByMapper == true;
-        _deleteButton.gameObject.SetActive(!officialConfig);
+        _previewButton.interactable = enabled && playableFile;
+        _deleteVideoButton.interactable = enabled && (managed || canDownload ||
+            (downloading && _currentVideo?.DownloadState != DownloadState.Cancelled));
+        var label = playableFile ? "Delete Video" : downloading ? "Cancel" : "Download";
+        if (_deleteVideoButtonText.text != label) _deleteVideoButtonText.SetText(label);
+        if (_deleteVideoUnderline != null)
+            _deleteVideoUnderline.color = playableFile || downloading ? Color.grey
+                : enabled && canDownload ? Color.green : Color.clear;
 
-        switch (_currentVideo.DownloadState)
+        if (_deleteVideoHint != null)
         {
-            case DownloadState.Converting:
-            case DownloadState.Preparing:
-            case DownloadState.Downloading:
-            case DownloadState.DownloadingVideo:
-            case DownloadState.DownloadingAudio:
-                _deleteVideoButtonText.SetText("Cancel");
-                _previewButton.interactable = false;
-                _deleteVideoButton.transform.Find("Underline").gameObject.GetComponent<Image>().color = Color.grey;
-                break;
-            case DownloadState.NotDownloaded:
-            case DownloadState.Cancelled:
-                _deleteVideoButtonText.SetText("Download");
-                _deleteVideoButton.interactable = false;
-                var underlineColor = Color.clear;
-                if (state && _downloadService.LibrariesAvailable())
-                {
-                    underlineColor = Color.green;
-                    _deleteVideoButton.interactable = true;
-                }
-
-                _deleteVideoButton.transform.Find("Underline").gameObject.GetComponent<Image>().color = underlineColor;
-                _previewButton.interactable = false;
-                break;
-            default:
-                _deleteVideoButtonText.SetText("Delete Video");
-                _deleteVideoButton.transform.Find("Underline").gameObject.GetComponent<Image>().color = Color.grey;
-                _previewButton.interactable = state;
-                break;
+            _deleteVideoHint.text = state switch
+            {
+                ResolveState.Present => managed ? "Delete this video file" : "Not managed by Theater yet",
+                ResolveState.Downloading => "Cancel the download",
+                ResolveState.Missing => "Download the video",
+                _ => resolution?.Message ?? ""
+            };
         }
     }
 
     private async Task CheckEntitlementAndEnableSearch(BeatmapLevel level)
     {
         var entitlement = await VideoLoader.GetEntitlementForLevel(level);
-        if (entitlement == EntitlementStatus.Owned && _currentLevel == level) _searchButton.gameObject.SetActive(true);
+        if (entitlement == EntitlementStatus.Owned && _currentLevel == level && _config.TheaterActive)
+            _searchButton.gameObject.SetActive(true);
     }
 
     public void SetupVideoDetails()
@@ -418,17 +437,14 @@ public class VideoMenuUI : IInitializable, IDisposable
         _videoSearchResultsViewRect.gameObject.SetActive(false);
         _levelDetailMenu?.SetActive(false);
 
-        if (_currentVideo == null || !_config.TheaterActive || !_downloadService.LibrariesAvailable())
+        if (_currentVideo == null || !_config.TheaterActive || !_registry.LibrariesAvailable())
         {
             ResetVideoMenu();
             _loggingService.Debug("No video configured");
             return;
         }
 
-        // Update download state based on currently selected format
-        _currentVideo.UpdateDownloadState(_config.Format);
-
-        SetupLevelDetailView(_currentVideo!);
+        SetupLevelDetailView(_currentVideo);
 
         //Skip setting up the video menu if it's not showing. Prevents an unnecessary web request for the thumbnail.
         if (!_videoMenuActive)
@@ -438,7 +454,7 @@ public class VideoMenuUI : IInitializable, IDisposable
             return;
         }
 
-        if (_currentVideo!.videoID == null && _currentVideo.videoUrl == null)
+        if (_currentVideo.Source.Kind == VideoSourceKind.None)
         {
             ResetVideoMenu();
             if (_currentVideo.forceEnvironmentModifications != true) return;
@@ -460,8 +476,8 @@ public class VideoMenuUI : IInitializable, IDisposable
         _videoAuthorText.text = "Author: " + TheaterFileHelpers.FilterEmoji(_currentVideo.author ?? "Unknown Author");
         _videoDurationText.text = "Duration: " + TheaterFileHelpers.SecondsToString(_currentVideo.duration);
 
-        SetThumbnail(_currentVideo.videoID != null
-            ? $"https://i.ytimg.com/vi/{_currentVideo.videoID}/hqdefault.jpg"
+        SetThumbnail(_currentVideo.Source.YouTubeId is { } id
+            ? $"https://i.ytimg.com/vi/{id}/hqdefault.jpg"
             : null);
 
         UpdateStatusText(_currentVideo);
@@ -473,7 +489,7 @@ public class VideoMenuUI : IInitializable, IDisposable
         if (_currentVideo == null) return;
 
         _videoOffsetText.text = $"{_currentVideo.offset:n0}" + " ms";
-        var original = GetOriginalOffset(_currentVideo);
+        var original = OffsetBaseline(_currentVideo);
         if (original == null || original == _currentVideo.offset)
         {
             _videoOffsetLabel.text = "Video Offset";
@@ -481,7 +497,7 @@ public class VideoMenuUI : IInitializable, IDisposable
         else
         {
             var delta = _currentVideo.offset - original.Value;
-            var source = _currentVideo.IsOfficialConfig || _currentVideo.bundledConfig == true ? "default" : "original";
+            var source = _currentVideo.IsOverlayBacked || _currentVideo.bundledConfig == true ? "default" : "original";
             _videoOffsetLabel.text = $"Video Offset <color=#A0A8B4>({delta.ToString("+#,0;-#,0")} ms from {source})</color>";
         }
 
@@ -516,151 +532,138 @@ public class VideoMenuUI : IInitializable, IDisposable
 
     private void UpdateRevertOffsetButton()
     {
-        var originalOffset = _currentVideo == null ? null : GetOriginalOffset(_currentVideo);
-        _revertOffsetButton.interactable = _currentVideo != null && originalOffset != null &&
-                                           (originalOffset != _currentVideo.offset ||
-                                            !Mathf.Approximately(GetOriginalPlaybackSpeed(_currentVideo), _currentVideo.PlaybackSpeed) ||
-                                            _currentVideo.userSettings?.customOffset == true);
+        _revertOffsetButton.interactable = _currentVideo is { } video && CanRevert(video);
     }
 
-    // The offset this video had before the user changed it: recorded on the first change (or when "Customize sync"
-    // is ticked on a mapper's config). Configs that came from the bundled list and were edited before this was
-    // recorded fall back to the bundled value.
-    private int? GetOriginalOffset(VideoConfig video)
+    private bool CanRevert(VideoConfig video)
     {
-        if (video.userSettings?.originalOffset != null) return video.userSettings.originalOffset;
-        if (video.bundledConfig == true && _currentLevel != null)
-            return _videoLoader.GetBundledConfigOffset(_currentLevel);
-        return null;
+        var offset = OffsetBaseline(video);
+        var speed = SpeedBaseline(video);
+        return (offset != null || speed != null) &&
+               ((offset != null && video.offset != offset.Value) ||
+                (speed != null && !Mathf.Approximately(video.PlaybackSpeed, speed.Value)) ||
+                video.userSettings?.customOffset == true);
     }
 
-    private static float GetOriginalPlaybackSpeed(VideoConfig video) =>
-        video.userSettings?.originalPlaybackSpeed ?? video.PlaybackSpeed;
-
-    public void SetupLevelDetailView(VideoConfig videoConfig)
+    private int? OffsetBaseline(VideoConfig video)
     {
-        if (videoConfig != _currentVideo) return;
+        if (video.IsOverlayBacked) return video.SourceBaselineOffset;
+        return video.userSettings?.originalOffset ??
+               (video.bundledConfig == true && _currentLevel != null
+                   ? _videoLoader.GetBundledConfigOffset(_currentLevel) : null);
+    }
 
-        // This is the case if the map only uses environment modifications
-        if ((_currentVideo.videoID == null && _currentVideo.videoUrl == null) || _levelDetailMenu == null) return;
+    private float? SpeedBaseline(VideoConfig video)
+    {
+        if (video.IsOverlayBacked) return video.SourceBaselineSpeed;
+        return video.userSettings?.originalPlaybackSpeed ??
+               (video.bundledConfig == true && _currentLevel != null
+                   ? _videoLoader.GetBundledConfigSpeed(_currentLevel) : null);
+    }
 
-        switch (videoConfig.DownloadState)
+    public void SetupLevelDetailView(VideoConfig video) => SetupLevelDetailView(video, false);
+
+    private void SetupLevelDetailView(VideoConfig video, bool showReady)
+    {
+        if (video != _currentVideo || _levelDetailMenu == null) return;
+
+        if (!_config.TheaterActive || !_registry.LibrariesAvailable() || video.Source.Kind == VideoSourceKind.None ||
+            video.Resolution.State == ResolveState.None)
         {
-            case DownloadState.Downloaded:
-                if (_difficultyData?.HasTheater() == false &&
-                    _extraSongData?.HasTheaterInAnyDifficulty() == false)
-                {
-                    _levelDetailMenu.SetActive(true);
-                    _levelDetailMenu.SetText("Please add Theater as a suggestion", null, Color.red);
-                }
-                else if (videoConfig.ErrorMessage != null)
-                {
-                    _levelDetailMenu.SetActive(true);
-                    _levelDetailMenu.SetText(videoConfig.ErrorMessage, null, Color.red, Color.red);
-                }
-                else
-                {
-                    _levelDetailMenu.SetText("Video ready!", null, Color.green);
-                }
+            _levelDetailMenu.SetActive(false);
+            return;
+        }
 
+        // "Video ready!" only sets the text, as before A1: the panel shows it right after a download (the JobEnded
+        // refresh activates it) and stays hidden on a plain selection. Every other state shows the panel.
+        var readyOnly = video.Resolution.State == ResolveState.Present &&
+                        !(_difficultyData?.HasTheater() == false && _extraSongData?.HasTheaterInAnyDifficulty() == false) &&
+                        video.ErrorMessage == null;
+        if (!readyOnly || showReady) _levelDetailMenu.SetActive(true);
+        switch (video.Resolution.State)
+        {
+            case ResolveState.Present:
+                if (_difficultyData?.HasTheater() == false && _extraSongData?.HasTheaterInAnyDifficulty() == false)
+                    _levelDetailMenu.SetText("Please add Theater as a suggestion", null, Color.red);
+                else if (video.ErrorMessage != null)
+                    _levelDetailMenu.SetText(video.ErrorMessage, null, Color.red, Color.red);
+                else
+                    _levelDetailMenu.SetText("Video ready!", null, Color.green);
                 break;
-            case DownloadState.Preparing:
-                _levelDetailMenu.SetActive(true);
-                _levelDetailMenu.SetText($"Preparing download...", "Cancel", Color.yellow, Color.red);
+            case ResolveState.Downloading:
+                var cancelling = video.DownloadState == DownloadState.Cancelled;
+                _levelDetailMenu.SetText(DownloadPhaseText(video), cancelling ? null : "Cancel",
+                    cancelling ? Color.red : Color.yellow, Color.red);
                 break;
-            case DownloadState.Downloading:
-                _levelDetailMenu.SetActive(true);
-                _levelDetailMenu.SetText(
-                    $"Downloading ({Convert.ToInt32(videoConfig.DownloadProgress * 100).ToString()}%)", "Cancel",
-                    Color.yellow, Color.red);
-                break;
-            case DownloadState.DownloadingVideo:
-                _levelDetailMenu.SetActive(true);
-                _levelDetailMenu.SetText(
-                    $"Downloading video ({Convert.ToInt32(videoConfig.DownloadProgress * 100).ToString()}%)", "Cancel",
-                    Color.yellow, Color.red);
-                break;
-            case DownloadState.DownloadingAudio:
-                _levelDetailMenu.SetActive(true);
-                _levelDetailMenu.SetText(
-                    $"Downloading audio ({Convert.ToInt32(videoConfig.DownloadProgress * 100).ToString()}%)", "Cancel",
-                    Color.yellow, Color.red);
-                break;
-            case DownloadState.Converting:
-                _levelDetailMenu.SetActive(true);
-                _levelDetailMenu.SetText(GetConversionProgressDisplayString(videoConfig),
-                    "Cancel", Color.yellow, Color.red);
-                break;
-            case DownloadState.NotDownloaded:
-                _levelDetailMenu.SetActive(true);
-                if (videoConfig.ErrorMessage != null)
-                    _levelDetailMenu.SetText(videoConfig.ErrorMessage, "Retry", Color.red, Color.red);
+            case ResolveState.Missing:
+                if (video.Resolution.Message != null)
+                    _levelDetailMenu.SetText(video.Resolution.Message, "Retry", Color.red, Color.red);
                 else if (_difficultyData?.HasTheaterRequirement() == true)
                     _levelDetailMenu.SetText("Video required to play this map", "Download", Color.red, Color.green);
+                else if (video.Kind is ConfigKind.User or ConfigKind.Authoring)
+                    // The user's own choice (Search or WIP), not a mapper suggestion: Theater's blue instead of green
+                    _levelDetailMenu.SetText("Video available", "Download Video", OwnVideoBlue, OwnVideoBlue);
                 else
                     _levelDetailMenu.SetText("Video available", "Download Video", null, Color.green);
-
                 break;
-            case DownloadState.Cancelled:
-                _levelDetailMenu.SetActive(true);
-                _levelDetailMenu.SetText("Cancelling...", "Download Video", Color.red, Color.green);
+            case ResolveState.MissingLocal:
+            case ResolveState.Unsupported:
+            case ResolveState.Blocked:
+                _levelDetailMenu.SetText(video.Resolution.Message, null, Color.red);
                 break;
             default:
-                throw new ArgumentOutOfRangeException();
+                _loggingService.Warn($"Unexpected Theater level-detail state: {video.Resolution.State}");
+                _levelDetailMenu.SetActive(false);
+                break;
         }
     }
 
-    private void UpdateStatusText(VideoConfig videoConfig)
+    private void UpdateStatusText(VideoConfig video)
     {
-        if (videoConfig != _currentVideo || !_videoMenuActive) return;
+        if (video != _currentVideo || !_videoMenuActive || !_videoDetailsViewRect.gameObject.activeSelf) return;
 
-        switch (videoConfig.DownloadState)
+        UpdateMediaButtons(true);
+        switch (video.Resolution.State)
         {
-            case DownloadState.Downloaded:
+            case ResolveState.Present:
                 _videoStatusText.text = "Downloaded";
                 _videoStatusText.color = Color.green;
                 break;
-            case DownloadState.Preparing:
-                _videoStatusText.text = $"Preparing download...";
-                _videoStatusText.color = Color.yellow;
-                _previewButton.interactable = false;
+            case ResolveState.Downloading:
+                _videoStatusText.text = DownloadPhaseText(video);
+                _videoStatusText.color = video.DownloadState == DownloadState.Cancelled ? Color.red : Color.yellow;
                 break;
-            case DownloadState.Downloading:
-                _videoStatusText.text =
-                    $"Downloading ({Convert.ToInt32(videoConfig.DownloadProgress * 100).ToString()}%)";
-                _videoStatusText.color = Color.yellow;
-                _previewButton.interactable = false;
-                break;
-            case DownloadState.DownloadingVideo:
-                _videoStatusText.text =
-                    $"Downloading video ({Convert.ToInt32(videoConfig.DownloadProgress * 100).ToString()}%)";
-                _videoStatusText.color = Color.yellow;
-                _previewButton.interactable = false;
-                break;
-            case DownloadState.DownloadingAudio:
-                _videoStatusText.text =
-                    $"Downloading audio ({Convert.ToInt32(videoConfig.DownloadProgress * 100).ToString()}%)";
-                _videoStatusText.color = Color.yellow;
-                _previewButton.interactable = false;
-                break;
-            case DownloadState.Converting:
-                var convertingText = GetConversionProgressDisplayString(videoConfig);
-                _videoStatusText.text = convertingText;
-                _videoStatusText.color = Color.yellow;
-                _previewButton.interactable = false;
-                break;
-            case DownloadState.NotDownloaded:
-                _videoStatusText.text = videoConfig.ErrorMessage ?? "Not downloaded";
+            case ResolveState.Missing:
+            case ResolveState.MissingLocal:
+            case ResolveState.Unsupported:
+            case ResolveState.Blocked:
+                _videoStatusText.text = video.Resolution.Message ?? "Not downloaded";
                 _videoStatusText.color = Color.red;
-                _previewButton.interactable = false;
                 break;
-            case DownloadState.Cancelled:
-                _videoStatusText.text = "Cancelling...";
-                _videoStatusText.color = Color.red;
-                _previewButton.interactable = false;
+            case ResolveState.None:
+                _videoStatusText.text = "";
                 break;
             default:
-                throw new ArgumentOutOfRangeException();
+                _loggingService.Warn($"Unexpected Theater status state: {video.Resolution.State}");
+                _videoStatusText.text = "";
+                break;
+        }
+    }
+
+    private string DownloadPhaseText(VideoConfig video)
+    {
+        var percentage = Convert.ToInt32(video.DownloadProgress * 100);
+        switch (video.DownloadState)
+        {
+            case DownloadState.Preparing: return "Preparing download...";
+            case DownloadState.Downloading: return $"Downloading ({percentage}%)";
+            case DownloadState.DownloadingVideo: return $"Downloading video ({percentage}%)";
+            case DownloadState.DownloadingAudio: return $"Downloading audio ({percentage}%)";
+            case DownloadState.Converting: return GetConversionProgressDisplayString(video);
+            case DownloadState.Cancelled: return "Cancelling...";
+            default:
+                _loggingService.Warn($"Unexpected Theater download phase: {video.DownloadState}");
+                return "Downloading";
         }
     }
 
@@ -684,67 +687,19 @@ public class VideoMenuUI : IInitializable, IDisposable
         if (level == null) return;
 
         var coverSprite = await level.previewMediaData.GetCoverSpriteAsync();
-        _videoThumnnail.sprite = coverSprite;
+        if (_currentLevel == level && _thumbnailURL == null) _videoThumnnail.sprite = coverSprite;
     }
 
     public void HandleDidSelectEditorBeatmap(BeatmapDataModel beatmapData, string originalPath)
     {
         _editorBeatmapSelected = true;
-        CancelAutoSync();
-        if (!_config.TheaterActive) return;
-
-        _playbackManager.StopPreview(true);
-        if (_currentVideo?.NeedsToSave == true) _videoLoader.SaveVideoConfig(_currentVideo);
-
-        _currentVideo = _videoLoader.GetConfigForEditorLevel(beatmapData, originalPath);
-        _videoLoader.SetupFileSystemWatcher(originalPath);
-        _playbackManager.SetSelectedLevel(null, _currentVideo);
+        _selectionService.SelectEditor(originalPath);
     }
 
     public void HandleDidSelectLevel(BeatmapLevel? level)
     {
-        //These will be set a bit later by a Harmony patch. Clear them to not accidentally access outdated info.
-        _extraSongData = null;
-        _difficultyData = null;
-
-        //Ignores the duplicate event that occurs when selecting a playlist song
-        if (_currentLevel == level && _currentLevelIsPlaylistSong) return;
-
-        CancelAutoSync();
         _editorBeatmapSelected = false;
-        _currentLevelIsPlaylistSong = InstalledMods.BeatSaberPlaylistsLib && level.IsPlaylistLevel();
-        if (InstalledMods.BeatSaberPlaylistsLib && _currentLevelIsPlaylistSong)
-            level = level.GetLevelFromPlaylistIfAvailable();
-
-        if (!_config.TheaterActive)
-        {
-            // Keep track of the selection so turning Theater back on can load it
-            if (_currentVideo?.NeedsToSave == true) _videoLoader.SaveVideoConfig(_currentVideo);
-            _currentLevel = level;
-            _currentVideo = null;
-            return;
-        }
-
-        _playbackManager.StopPreview(true);
-
-        if (_currentVideo?.NeedsToSave == true) _videoLoader.SaveVideoConfig(_currentVideo);
-        _currentLevel = level;
-        if (_currentLevel == null)
-        {
-            _currentVideo = null;
-            _playbackManager.SetSelectedLevel(null, null);
-            SetupVideoDetails();
-            return;
-        }
-
-        _currentVideo = _videoLoader.GetConfigForLevel(_currentLevel);
-
-        _videoLoader.SetupFileSystemWatcher(_currentLevel);
-        _playbackManager.SetSelectedLevel(_currentLevel, _currentVideo);
-        SetupVideoDetails();
-
-        _searchText = _currentLevel.songName +
-                      (!string.IsNullOrEmpty(_currentLevel.songAuthorName) ? " " + _currentLevel.songAuthorName : "");
+        _selectionService.SelectLevel(level);
     }
 
     private void OnLevelSelected(LevelSelectedArgs levelSelectedArgs)
@@ -772,11 +727,35 @@ public class VideoMenuUI : IInitializable, IDisposable
         if (_currentVideo != null) SetupLevelDetailView(_currentVideo);
     }
 
-    public void OnConfigChanged(VideoConfig? config)
+    private void OnSelectionChanged(VideoConfig? config, SelectionChangeReason reason)
     {
+        if (reason == SelectionChangeReason.JobProgress)
+        {
+            if (config == null) return;
+            UpdateStatusText(config);
+            SetupLevelDetailView(config);
+            return;
+        }
+
         CancelAutoSync();
+        if (_deleteTicket != null) CloseDeleteVideoModal();
+        if (_trashWipGeneration != null) CloseTrashWipModal();
+        if (reason == SelectionChangeReason.Selected)
+        {
+            _extraSongData = null;
+            _difficultyData = null;
+            _currentLevel = _selectionService.CurrentLevel;
+            _searchGeneration++;
+            _searchService.StopSearch();
+            _searchText = _currentLevel == null ? "" : _currentLevel.songName +
+                (!string.IsNullOrEmpty(_currentLevel.songAuthorName) ? " " + _currentLevel.songAuthorName : "");
+        }
+
         _currentVideo = config;
         SetupVideoDetails();
+        // A finished download shows "Video ready!" until the next selection, as before A1
+        if (reason == SelectionChangeReason.JobEnded && config != null) SetupLevelDetailView(config, showReady: true);
+        if (reason != SelectionChangeReason.Selected) _levelDetailMenu?.RefreshContent();
     }
 
     public void StatusViewerDidEnable(object sender, EventArgs e)
@@ -791,8 +770,9 @@ public class VideoMenuUI : IInitializable, IDisposable
         CancelAutoSync();
         _videoMenuActive = false;
         CloseDisplaySettings(false);
-        if (_currentVideo?.NeedsToSave == true) _videoLoader.SaveVideoConfig(_currentVideo);
-
+        if (_deleteTicket != null) CloseDeleteVideoModal();
+        if (_trashWipGeneration != null) CloseTrashWipModal();
+        _searchGeneration++;
         _searchService.StopSearch();
 
         try
@@ -809,7 +789,8 @@ public class VideoMenuUI : IInitializable, IDisposable
     // Remember the starting offset and speed on the first sync change, so "Revert sync" can go back to them
     private void RecordOriginalSync(VideoConfig video)
     {
-        var originalOffset = GetOriginalOffset(video) ?? video.offset;
+        if (video.Kind is not (ConfigKind.User or ConfigKind.Authoring)) return;
+        var originalOffset = OffsetBaseline(video) ?? video.offset;
         video.userSettings ??= new UserSettings();
         video.userSettings.originalOffset ??= originalOffset;
         video.userSettings.originalPlaybackSpeed ??= video.PlaybackSpeed;
@@ -823,14 +804,26 @@ public class VideoMenuUI : IInitializable, IDisposable
         ChangeOffset(offset);
     }
 
-    private void ChangeOffset(int delta)
+    private void ChangeOffset(int delta, bool save = true)
     {
         if (_currentVideo == null) return;
 
         _currentVideo.offset += delta;
-        _currentVideo.NeedsToSave = true;
         if (delta != 0) _playbackManager.ApplyOffset(delta);
         UpdateOffsetControls();
+        if (save) SaveSync();
+    }
+
+    private void SaveSync()
+    {
+        if (!_selectionService.SaveSync(out _)) ShowStatusError("Couldn't save sync settings. See the log.");
+    }
+
+    private void ShowStatusError(string message)
+    {
+        if (_videoStatusText == null) return;
+        _videoStatusText.text = message;
+        _videoStatusText.color = Color.red;
     }
 
     [UIAction("on-search-action")]
@@ -850,6 +843,7 @@ public class VideoMenuUI : IInitializable, IDisposable
 
     private IEnumerator UpdateSearchResults(YTResult result)
     {
+        var generation = _searchGeneration;
         var title =
             $"[{TheaterFileHelpers.SecondsToString(result.Duration)}] {TheaterFileHelpers.FilterEmoji(result.Title)}";
         var description = $"{TheaterFileHelpers.FilterEmoji(result.Author)}";
@@ -871,10 +865,10 @@ public class VideoMenuUI : IInitializable, IDisposable
         }
 
         var item = new CustomListTableData.CustomCellInfo(title, description);
-        var request = UnityWebRequestTexture.GetTexture($"https://i.ytimg.com/vi/{result.ID}/mqdefault.jpg");
+        using var request = UnityWebRequestTexture.GetTexture($"https://i.ytimg.com/vi/{result.ID}/mqdefault.jpg");
         yield return request.SendWebRequest();
-        if (request.result != UnityWebRequest.Result.ConnectionError &&
-            request.result != UnityWebRequest.Result.ProtocolError)
+        if (generation != _searchGeneration) yield break;
+        if (request.result == UnityWebRequest.Result.Success)
         {
             var tex = ((DownloadHandlerTexture)request.downloadHandler).texture;
             item.Icon = Sprite.Create(tex, new Rect(0, 0, tex.width, tex.height), Vector2.one * 0.5f, 100, 1);
@@ -885,33 +879,12 @@ public class VideoMenuUI : IInitializable, IDisposable
         }
 
         _customListTableData.Data.Add(item);
+        _rowResults.Add(result);
         _customListTableData.TableView.ReloadDataKeepingPosition();
 
         _downloadButton.interactable = _selectedCell != -1;
         _downloadButton.transform.Find("Underline").gameObject.GetComponent<Image>().color = Color.green;
-        _searchResultsLoadingText.gameObject.SetActive(false);
-    }
-
-    private void OnDownloadFinished(VideoConfig video)
-    {
-        if (_currentVideo != video) return;
-
-        if (video.ErrorMessage != null)
-        {
-            SetupVideoDetails();
-            return;
-        }
-
-        // Update state to reflect the currently selected format
-        video.UpdateDownloadState(_config.Format);
-
-        _playbackManager.PrepareVideo(video);
-
-        if (_currentLevel != null) _videoLoader.RemoveConfigFromCache(_currentLevel);
-
-        SetupVideoDetails();
-        _levelDetailMenu?.SetActive(true);
-        _levelDetailMenu?.RefreshContent();
+        if (!_searchSaveFailed) _searchResultsLoadingText.gameObject.SetActive(false);
     }
 
     public void ShowKeyboard()
@@ -931,82 +904,112 @@ public class VideoMenuUI : IInitializable, IDisposable
     [UsedImplicitly]
     private void OnDeleteVideoAction()
     {
-        CancelAutoSync();
-        if (_currentVideo == null)
+        if (_currentVideo is not { } video) return;
+
+        switch (video.Resolution.State)
         {
-            _loggingService.Warn("Current video was null on delete action");
+            case ResolveState.Downloading when video.DownloadState != DownloadState.Cancelled:
+                _selectionService.CancelDownloadForCurrent();
+                break;
+            case ResolveState.Missing when _registry.LibrariesAvailable():
+                _selectionService.StartDownloadForCurrent();
+                break;
+            case ResolveState.Present when video.Resolution.Owner != MediaOwner.PlaybackOnly:
+                _deleteTicket = _selectionService.CaptureDeleteVideo();
+                if (_deleteTicket != null) _bsmlParserParams.EmitEvent("show-delete-video");
+                break;
+        }
+    }
+
+    [UIAction("on-delete-video-confirm")]
+    [UsedImplicitly]
+    private void OnDeleteVideoConfirm()
+    {
+        var ticket = _deleteTicket;
+        CloseDeleteVideoModal();
+        if (ticket == null)
+        {
+            ShowStatusError(VideoSelectionService.SelectionChangedNote);
             return;
         }
 
+        if (!_selectionService.ConfirmDeleteVideo(ticket, out var note) && note != null) ShowStatusError(note);
+    }
+
+    [UIAction("on-delete-video-cancel")]
+    [UsedImplicitly]
+    private void CloseDeleteVideoModal()
+    {
+        _deleteTicket = null;
+        _bsmlParserParams.EmitEvent("hide-delete-video");
+    }
+
+    private void RetireForVideoDelete()
+    {
+        CancelAutoSync();
         _playbackManager.StopPreview(true);
-
-        switch (_currentVideo.DownloadState)
-        {
-            case DownloadState.Preparing:
-            case DownloadState.Downloading:
-            case DownloadState.DownloadingAudio:
-            case DownloadState.DownloadingVideo:
-                _downloadService.CancelDownload(_currentVideo);
-                break;
-            case DownloadState.NotDownloaded:
-            case DownloadState.Cancelled:
-                _currentVideo.DownloadProgress = 0;
-                _searchService.StopSearch();
-                _downloadService.StartDownload(_currentVideo, _config.QualityMode, _config.Format);
-                _currentVideo.NeedsToSave = true;
-                _videoLoader.AddConfigToCache(_currentVideo, _currentLevel!);
-                break;
-            default:
-                // Unload before deleting so the next load cannot try the deleted file.
-                _playbackManager.StopAndUnloadVideo();
-                _videoLoader.DeleteVideo(_currentVideo, _config.Format);
-                // Any playback error described the file that's now deleted
-                _currentVideo.ErrorMessage = null;
-                SetupLevelDetailView(_currentVideo);
-                _levelDetailMenu?.RefreshContent();
-                break;
-        }
-
-        UpdateStatusText(_currentVideo);
-        SetButtonState(true);
+        _playbackManager.StopAndUnloadVideo();
     }
 
     [UIAction("on-delete-config-action")]
     [UsedImplicitly]
     private void OnDeleteConfigAction()
     {
-        CancelAutoSync();
-        if (_currentVideo == null || _currentLevel == null)
+        switch (_currentVideo?.Kind)
         {
-            _loggingService.Warn("Failed to delete config: Either currentVideo or currentLevel is null");
+            case ConfigKind.User:
+                RetireForTrash();
+                if (!_selectionService.Trash(out _))
+                    ShowStatusError("Some video settings couldn't be removed. See the log.");
+                break;
+            case ConfigKind.Authoring:
+                // The WIP map's own config can hold hand-made screen and environment settings: confirm first
+                _trashWipGeneration = _selectionService.Generation;
+                _bsmlParserParams.EmitEvent("show-trash-wip");
+                break;
+        }
+    }
+
+    [UIAction("on-trash-wip-confirm")]
+    [UsedImplicitly]
+    private void OnTrashWipConfirm()
+    {
+        var generation = _trashWipGeneration;
+        CloseTrashWipModal();
+        if (generation == null || generation != _selectionService.Generation || _currentVideo?.Kind != ConfigKind.Authoring)
+        {
+            ShowStatusError(VideoSelectionService.SelectionChangedNote);
             return;
         }
 
+        RetireForTrash();
+        if (!_selectionService.TrashAuthoring(out _))
+            ShowStatusError("Some video settings couldn't be removed. See the log.");
+    }
+
+    [UIAction("on-trash-wip-cancel")]
+    [UsedImplicitly]
+    private void CloseTrashWipModal()
+    {
+        _trashWipGeneration = null;
+        _bsmlParserParams.EmitEvent("hide-trash-wip");
+    }
+
+    private void RetireForTrash()
+    {
+        CancelAutoSync();
         _playbackManager.StopPreview(true);
         _playbackManager.StopPlayback();
         _playbackManager.HideVideoPlayer();
-        // Unload before deleting. A stopped player keeps the file's path, and the next load would try the deleted
-        // file again and fail (2026-11-25: this broke all playback until a restart).
         _playbackManager.UnloadVideo();
-
-        if (_currentVideo.IsDownloading) _downloadService.CancelDownload(_currentVideo);
-
-        // Delete all downloaded formats when user explicitly deletes the video
-        foreach (VideoFormats.Format format in Enum.GetValues(typeof(VideoFormats.Format)))
-        {
-            _videoLoader.DeleteVideo(_currentVideo, format);
-        }
-        var success = _videoLoader.DeleteConfig(_currentVideo, _currentLevel);
-        if (success) _currentVideo = null;
-
-        _levelDetailMenu?.SetActive(false);
-        ResetVideoMenu();
     }
 
     [UIAction("on-back-action")]
     [UsedImplicitly]
     private void OnBackAction()
     {
+        _searchGeneration++;
+        _searchService.StopSearch();
         _videoDetailsViewRect.gameObject.SetActive(true);
         _videoSearchResultsViewRect.gameObject.SetActive(false);
         SetupVideoDetails();
@@ -1016,6 +1019,7 @@ public class VideoMenuUI : IInitializable, IDisposable
     [UsedImplicitly]
     private void OnQueryAction(string query)
     {
+        _searchGeneration++;
         _noVideoViewRect.gameObject.SetActive(false);
         _videoDetailsViewRect.gameObject.SetActive(false);
         _videoSearchResultsViewRect.gameObject.SetActive(true);
@@ -1050,6 +1054,9 @@ public class VideoMenuUI : IInitializable, IDisposable
 
     private void ResetSearchView()
     {
+        _searchGeneration++;
+        _rowResults.Clear();
+        _searchSaveFailed = false;
         if (_searchLoadingCoroutine != null) _coroutineStarter.StopCoroutine(_searchLoadingCoroutine);
         if (_updateSearchResultsCoroutine != null)
             _coroutineStarter.StopCoroutine(_updateSearchResultsCoroutine);
@@ -1093,7 +1100,7 @@ public class VideoMenuUI : IInitializable, IDisposable
     [UsedImplicitly]
     private void OnSelectCell(TableView view, int selection)
     {
-        if (_customListTableData.Data.Count > selection)
+        if (selection >= 0 && selection < _rowResults.Count)
         {
             _selectedCell = selection;
             _downloadButton.interactable = true;
@@ -1109,28 +1116,31 @@ public class VideoMenuUI : IInitializable, IDisposable
     [UsedImplicitly]
     private void OnDownloadAction()
     {
-        _loggingService.Debug("Download pressed");
-        if (_selectedCell < 0 || _currentLevel == null)
+        if (_selectedCell < 0 || _selectedCell >= _rowResults.Count)
         {
-            _loggingService.Error("No cell or level selected on download action");
+            _loggingService.Error("No search row selected on download action");
             return;
         }
 
-        _downloadButton.interactable = false;
-        var config =
-            new VideoConfig(_searchService.SearchResults[_selectedCell], VideoLoader.GetTheaterLevelPath(_currentLevel))
-            { NeedsToSave = true };
-        _videoLoader.AddConfigToCache(config, _currentLevel);
+        if (!_selectionService.SaveSearchChoice(_rowResults[_selectedCell], out _))
+        {
+            _searchSaveFailed = true;
+            if (_searchLoadingCoroutine != null) _coroutineStarter.StopCoroutine(_searchLoadingCoroutine);
+            _searchResultsLoadingText.gameObject.SetActive(true);
+            _searchResultsLoadingText.SetText("Couldn't save your video choice. See the log.");
+            return;
+        }
+
         _searchService.StopSearch();
-        _downloadService.StartDownload(config, _config.QualityMode, _config.Format);
-        _currentVideo = config;
-        SetupVideoDetails();
+        _searchGeneration++;
+        _videoSearchResultsViewRect.gameObject.SetActive(false);
     }
 
     [UIAction("on-preview-action")]
     [UsedImplicitly]
     private void OnPreviewAction()
     {
+        if (_currentVideo?.Resolution.State != ResolveState.Present) return;
         _playbackManager.StartPreview().LogErrors(_loggingService, "Preview");
         SetButtonState(true);
     }
@@ -1139,21 +1149,19 @@ public class VideoMenuUI : IInitializable, IDisposable
     [UsedImplicitly]
     private void OnRevertOffsetAction()
     {
-        if (_currentVideo == null) return;
+        if (_currentVideo is not { } video || !CanRevert(video)) return;
 
-        var originalOffset = GetOriginalOffset(_currentVideo);
-        if (originalOffset == null) return;
+        var offset = OffsetBaseline(video) ?? video.offset;
+        var speed = SpeedBaseline(video);
+        if (speed != null) video.playbackSpeed = speed.Value;
+        if (video.IsOverlayBacked)
+            (video.userSettings ??= new UserSettings()).customOffset = false;
+        else
+            video.userSettings = null;
 
-        var originalSpeed = GetOriginalPlaybackSpeed(_currentVideo);
-        _loggingService.Info(
-            $"Reverting sync from {_currentVideo.offset} ms at {_currentVideo.PlaybackSpeed}x to {originalOffset.Value} ms at {originalSpeed}x");
-
-        // Clear the saved offset and speed baselines so mapper configs show "Customize sync" again.
-        _currentVideo.userSettings = null;
-        _currentVideo.playbackSpeed = Mathf.Approximately(originalSpeed, 1f) ? null : originalSpeed;
-        _currentVideo.NeedsToSave = true;
         _playbackManager.ApplyPlaybackSpeed();
-        ChangeOffset(originalOffset.Value - _currentVideo.offset);
+        ChangeOffset(offset - video.offset, save: false);
+        SaveSync();
     }
 
     #region Auto sync
@@ -1179,7 +1187,7 @@ public class VideoMenuUI : IInitializable, IDisposable
             return;
         }
 
-        var videoPath = _currentVideo.GetVideoPathForFormat(_config.Format);
+        var videoPath = _currentVideo.ResolvedPath;
         if (videoPath == null || !File.Exists(videoPath))
         {
             ShowAutoSyncMessage("Auto sync failed", "Couldn't find the downloaded video file.");
@@ -1426,7 +1434,7 @@ public class VideoMenuUI : IInitializable, IDisposable
         _currentVideo.offset = _autoSyncStartOffset;
         RecordOriginalSync(_currentVideo);
         _currentVideo.offset = target;
-        _currentVideo.NeedsToSave = true;
+        SaveSync();
 
         // Like the offset buttons: also moves the video that plays behind the song select, not just Preview
         if (target != playerOffset) _playbackManager.ApplyOffset(target - playerOffset);
@@ -1584,20 +1592,8 @@ public class VideoMenuUI : IInitializable, IDisposable
     private void OnTheaterEnabledChanged(bool enabled)
     {
         CancelAutoSync();
-        if (enabled)
-        {
-            // Load the selected level again, now that Theater is on
-            var level = _currentLevel;
-            _currentLevel = null;
-            _currentLevelIsPlaylistSong = false;
-            HandleDidSelectLevel(level);
-            if (_displaySettingsOpen) _playbackManager.SetBrightnessPreview(true);
-            return;
-        }
-
-        if (_currentVideo?.NeedsToSave == true) _videoLoader.SaveVideoConfig(_currentVideo);
-        _currentVideo = null;
-        SetupVideoDetails();
+        _selectionService.Reselect();
+        if (enabled && _displaySettingsOpen) _playbackManager.SetBrightnessPreview(true);
     }
 
     #endregion

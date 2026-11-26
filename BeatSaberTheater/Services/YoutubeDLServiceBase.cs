@@ -1,7 +1,7 @@
 using System;
 using System.Diagnostics;
 using System.IO;
-using System.Threading;
+using BeatSaberTheater.Library;
 using BeatSaberTheater.Util;
 using IPA.Utilities;
 using Zenject;
@@ -46,59 +46,16 @@ internal abstract class YoutubeDLServiceBase : IInitializable
 
         if (File.Exists(userDataConfigPath))
         {
-            return $" --config-location \"{userDataConfigPath}\"";
+            return $" --config-location {JobProcessGroup.QuoteArg(userDataConfigPath)}";
         }
 
         if (File.Exists(libConfigPath))
         {
-            return $" --config-location \"{libConfigPath}\"";
+            return $" --config-location {JobProcessGroup.QuoteArg(libConfigPath)}";
         }
 
         // No config files found, ignore config
         return " --ignore-config";
-    }
-
-    protected void DisposeProcess(Process? process)
-    {
-        if (process == null) return;
-
-        int processId;
-        try
-        {
-            processId = process.Id;
-        }
-        catch (Exception)
-        {
-            return;
-        }
-
-        _loggingService.Debug($"[{processId}] Cleaning up process");
-
-        void WorkDelegate()
-        {
-            try
-            {
-                if (!process.HasExited) process.Kill();
-            }
-            catch (Exception exception)
-            {
-                if (!exception.Message.Contains("The operation completed successfully") &&
-                    !exception.Message.Contains("No process is associated with this object."))
-                    _loggingService.Warn(exception);
-            }
-
-            try
-            {
-                process.Dispose();
-            }
-            catch (Exception exception)
-            {
-                _loggingService.Warn(exception);
-            }
-        }
-
-        var thread = new Thread((ThreadStart)WorkDelegate);
-        thread.Start();
     }
 
     protected Process CreateProcess(string arguments, string? workingDirectory = null)
@@ -126,44 +83,12 @@ internal abstract class YoutubeDLServiceBase : IInitializable
         return process;
     }
 
-    protected void StartProcessThreaded(Process process)
-    {
-        void WorkDelegate()
-        {
-            var timer = new Stopwatch();
-            timer.Start();
-            var ret = process.Start();
-            process.BeginOutputReadLine();
-            process.BeginErrorReadLine();
-
-            _loggingService.Debug($"Starting thread took {timer.Elapsed.TotalMilliseconds}ms");
-            if (!ret) _loggingService.Error("Failed to start thread");
-        }
-
-        var thread = new Thread((ThreadStart)WorkDelegate);
-        thread.Start();
-    }
-
-    protected bool IsProcessRunning(Process? process)
-    {
-        try
-        {
-            return process is { HasExited: false };
-        }
-        catch (Exception e)
-        {
-            if (!(e is InvalidOperationException)) _loggingService.Warn(e);
-        }
-
-        return false;
-    }
-
     private void OnProcessDisposed(object sender, EventArgs eventArgs)
     {
         _loggingService.Debug("Process disposed");
     }
 
-    public void Initialize()
+    public virtual void Initialize()
     {
     }
 }

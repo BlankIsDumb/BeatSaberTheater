@@ -11,7 +11,6 @@ public class VideoMenuInstaller : Installer
         // System initialization
 
         // Video player and playback manager dependencies
-        Container.BindInterfacesAndSelfTo<DownloadService>().AsSingle();
         Container.BindInterfacesAndSelfTo<SearchService>().AsSingle();
         Container.BindInterfacesTo<VideoMenuUI>().AsSingle();
     }

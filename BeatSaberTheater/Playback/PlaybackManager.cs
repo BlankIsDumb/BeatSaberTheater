@@ -15,6 +15,7 @@ using BeatSaberTheater.Settings;
 using BeatSaberTheater.Util;
 using BeatSaberTheater.Video;
 using BeatSaberTheater.Video.Config;
+using BeatSaberTheater.Video.Selection;
 using BS_Utils.Gameplay;
 using BS_Utils.Utilities;
 using Unity.Profiling;
@@ -29,6 +30,7 @@ namespace BeatSaberTheater.Playback;
 public class PlaybackManager : MonoBehaviour
 {
     public bool IsPreviewPlaying { get; private set; }
+    internal event Action<VideoConfig>? PlaybackError;
 
     private AudioSource? _activeAudioSource;
     private Scene _activeScene = Scene.Other;
@@ -43,6 +45,8 @@ public class PlaybackManager : MonoBehaviour
     private DiContainer? _gameSceneContainer;
     private bool _gameSceneVideoPending;
     private IEnumerator? _prepareVideoCoroutine;
+    private string? _preparingPath;
+    private string? _selectedMediaPath;
     private int _previewGeneration;
     private float _previewStartTime;
     private DateTime _previewSyncStartTime;
@@ -175,7 +179,7 @@ public class PlaybackManager : MonoBehaviour
     [Inject] private readonly DisplaySettings _displaySettings = null!;
     [Inject] private readonly ILightManagerFactory _lightManagerFactory = null!;
     [Inject] private readonly LoggingService _loggingService = null!;
-    [Inject] private readonly VideoLoader _videoLoader = null!;
+    [Inject] private readonly VideoSelectionService _selectionService = null!;
 
     // [Inject] private readonly VideoMenuUI _videoMenu = null!;
     [Inject] private readonly ICustomVideoPlayerFactory _videoPlayerFactory = null!;
@@ -190,7 +194,7 @@ public class PlaybackManager : MonoBehaviour
         BSEvents.menuSceneLoaded += OnMenuSceneLoaded;
         BSEvents.songPaused += PauseVideo;
         BSEvents.songUnpaused += ResumeVideo;
-        VideoLoader.ConfigChanged += OnConfigChanged;
+        _selectionService.Changed += OnSelectionChanged;
         Events.DifficultySelected += DifficultySelected;
         _displaySettings.Changed += OnDisplaySettingsChanged;
         _displaySettings.TheaterEnabledChanged += OnTheaterEnabledChanged;
@@ -210,7 +214,7 @@ public class PlaybackManager : MonoBehaviour
         BSEvents.menuSceneLoaded -= OnMenuSceneLoaded;
         BSEvents.songPaused -= PauseVideo;
         BSEvents.songUnpaused -= ResumeVideo;
-        VideoLoader.ConfigChanged -= OnConfigChanged;
+        _selectionService.Changed -= OnSelectionChanged;
         Events.DifficultySelected -= DifficultySelected;
         _displaySettings.Changed -= OnDisplaySettingsChanged;
         _displaySettings.TheaterEnabledChanged -= OnTheaterEnabledChanged;
@@ -500,7 +504,9 @@ public class PlaybackManager : MonoBehaviour
     {
         CancelResyncAudioPause();
         _lateStartPending = false;
+        _videoPlayer.RemovePrepareCompletedEventHandler(ConfigChangedPrepareHandler);
         _videoPlayer.Stop();
+        _preparingPath = null;
         StopAllCoroutines();
         // A slow-speed start that never reached its first frame shouldn't switch the speed of whatever plays next
         _videoPlayer.RemoveFrameReadyEventHandler(ApplySpeedOnFirstFrame);
@@ -509,14 +515,21 @@ public class PlaybackManager : MonoBehaviour
 
     public void StopAndUnloadVideo()
     {
-        // Full teardown before unloading, as the trash button does. Its StopAllCoroutines also cancels a load waiting
-        // for its file lock and a delayed start waiting for the song clock, either of which would undo the unload.
+        // Cancel the pending prepare and delayed start before clearing the URL. Restore a calibration
+        // texture if it owned the screen when playback was retired.
+        var keepWhiteTest = _whiteTestShown && _videoPlayer.IsShowingTestTexture;
         StopPlayback();
-        _videoPlayer.UnloadVideo();
+        UnloadVideo();
+        if (keepWhiteTest)
+        {
+            _videoPlayer.ShowTestTexture(Texture2D.whiteTexture);
+            _lightManager.ShowWhiteTest(true);
+        }
     }
 
     public void UnloadVideo()
     {
+        _preparingPath = null;
         _videoPlayer.UnloadVideo();
     }
 
@@ -545,7 +558,8 @@ public class PlaybackManager : MonoBehaviour
     private void ConfigChangedPrepareHandler(VideoPlayer sender)
     {
         sender.prepareCompleted -= ConfigChangedPrepareHandler;
-        if (_activeScene == Scene.Menu || _activeAudioSource == null) return;
+        if (_activeScene == Scene.Menu || _activeAudioSource == null ||
+            sender.url != _videoConfig?.ResolvedPath || !sender.isPrepared) return;
 
         sender.frameReady += ConfigChangedFrameReadyHandler;
         PlayVideo(_lastKnownAudioSourceTime);
@@ -555,18 +569,8 @@ public class PlaybackManager : MonoBehaviour
     {
         if (_videoConfig == null) return;
 
-        var difficultyData = extraSongDataArgs.SelectedDifficultyData;
-        var songData = extraSongDataArgs.SongData;
-
-        // If there is any difficulty that has a Theater suggestion but the current one doesn't, disable playback. The current difficulty most likely has the suggestion missing on purpose.
-        // If there are no difficulties that have the suggestion set, play the video. It might be a video added by the user.
-        // Otherwise, if the map is WIP, disable playback even when no difficulty has the suggestion, to convince the mapper to add it.
-        if (difficultyData?.HasTheater() == false && songData?.HasTheaterInAnyDifficulty() == true)
-            _videoConfig.PlaybackDisabledByMissingSuggestion = true;
-        else if (_videoConfig.IsWIPLevel && difficultyData?.HasTheater() == false)
-            _videoConfig.PlaybackDisabledByMissingSuggestion = true;
-        else
-            _videoConfig.PlaybackDisabledByMissingSuggestion = false;
+        _videoConfig.PlaybackDisabledByMissingSuggestion = SuggestionGate.IsBlocked(_videoConfig.IsWipLevel,
+            extraSongDataArgs.SongData, extraSongDataArgs.SelectedDifficultyData);
 
         if (_videoConfig.PlaybackDisabledByMissingSuggestion)
         {
@@ -788,17 +792,18 @@ public class PlaybackManager : MonoBehaviour
                 return;
             }
 
-            var bsUtilsLevel = BS_Utils.Plugin.LevelData.GameplayCoreSceneSetupData.beatmapLevel;
-            if (_currentLevel?.levelID != bsUtilsLevel.levelID)
-            {
-                var video = _videoLoader.GetConfigForLevel(bsUtilsLevel);
-                SetSelectedLevel(bsUtilsLevel, video);
-            }
+            var setup = BS_Utils.Plugin.LevelData.GameplayCoreSceneSetupData;
+            if (_selectionService.CurrentLevel?.levelID != setup.beatmapLevel.levelID)
+                _selectionService.EnsureGameplaySelection(setup.beatmapLevel, setup.beatmapKey);
+
+            _currentLevel = _selectionService.CurrentLevel;
+            _videoConfig = _selectionService.Current;
+            _selectedMediaPath = _videoConfig?.ResolvedPath;
         }
 
         if (_videoConfig == null || !_videoConfig.IsPlayable)
         {
-            var videoPath = _videoConfig?.GetVideoPathForFormat(_config.Format);
+            var videoPath = _videoConfig?.ResolvedPath;
             _loggingService.Info("No video configured or video is not playable: " + videoPath);
 
             if (_config.CoverEnabled && (_videoConfig?.forceEnvironmentModifications == null ||
@@ -810,7 +815,9 @@ public class PlaybackManager : MonoBehaviour
         // Some mappers disable this accidentally
         gameObject.SetActive(true);
 
-        if (_videoConfig.NeedsToSave) _videoLoader.SaveVideoConfig(_videoConfig);
+        _videoPlayer.LoopVideo(_videoConfig.loop == true);
+        SetVideoPlayerScreenShaderParameters(_videoConfig);
+        _videoPlayer.SetBloomIntensity(_videoConfig.bloom);
 
         UpdateVideoPlayerPlacement(_videoConfig, _activeScene);
 
@@ -825,47 +832,68 @@ public class PlaybackManager : MonoBehaviour
         SetAudioSourcePanning(0);
         _videoPlayer.Mute();
         _loggingService.Info("Playing video from GameSceneLoaded");
-        // StopPlayback() above unloaded the video. Start loading it now, at scene load, instead of when the song starts.
-        var gameVideoPath = _videoConfig.GetVideoPathForFormat(_config.Format);
-        if (!_videoPlayer.PlayerIsPrepared && gameVideoPath != null && _videoPlayer.Url == gameVideoPath)
+        // StopPlayback() cancels a prepare. Re-arm it here before the song-start wait begins.
+        var gameVideoPath = _videoConfig.ResolvedPath;
+        if (_videoPlayer.Url != gameVideoPath) PrepareVideo(_videoConfig);
+        else if (!_videoPlayer.PlayerIsPrepared)
+        {
+            _preparingPath = gameVideoPath;
             _videoPlayer.Prepare();
+        }
         _gameSceneVideoPending = true;
         StartCoroutine(PlayVideoAfterAudioSourceCoroutine(false));
         SceneChanged();
     }
 
-    private void OnConfigChanged(VideoConfig? config)
+    private void OnSelectionChanged(VideoConfig? config, SelectionChangeReason reason)
     {
-        OnConfigChanged(config, false);
-    }
+        if (reason == SelectionChangeReason.JobProgress) return;
+        if (_videoPlayer == null)
+        {
+            // Menu selection can be reported before the player's fresh-menu initialization.
+            _currentLevel = _selectionService.CurrentLevel;
+            _videoConfig = config;
+            return;
+        }
 
-    private void OnConfigChanged(VideoConfig? config, bool? reloadVideo)
-    {
-        var previousVideoPath = _videoConfig?.GetVideoPathForFormat(_config.Format);
+        if (_activeScene == Scene.Menu) StopPreview(true);
+        var previousPath = _selectedMediaPath;
+        var currentPath = config?.ResolvedPath;
+        _selectedMediaPath = currentPath;
+        if (reason != SelectionChangeReason.Selected && previousPath != null && currentPath == null)
+        {
+            _videoConfig = config;
+            _currentLevel = _selectionService.CurrentLevel;
+            StopAndUnloadVideo();
+            if (!_whiteTestShown) _videoPlayer.FadeOut();
+            return;
+        }
+
+        if (reason == SelectionChangeReason.Selected)
+        {
+            SetSelectedLevel(_selectionService.CurrentLevel, config);
+            return;
+        }
+
         _videoConfig = config;
-
         if (config == null)
         {
             if (!_whiteTestShown) _videoPlayer.Hide();
             return;
         }
 
-        if (!config.IsPlayable &&
-            (config.forceEnvironmentModifications == null || config.forceEnvironmentModifications == false)) return;
+        if (!config.IsPlayable && config.forceEnvironmentModifications != true) return;
 
-        if (_activeScene == Scene.Menu)
-        {
-            StopPreview(true);
-        }
-        else
+        if (_activeScene != Scene.Menu)
         {
             UpdateVideoPlayerPlacement(config, _activeScene);
             ResyncVideo();
         }
 
-        var currentVideoPath = config.GetVideoPathForFormat(_config.Format);
-        if (previousVideoPath != currentVideoPath || reloadVideo == true)
+        if (currentPath != null && (previousPath != currentPath ||
+                                    (!_videoPlayer.PlayerIsPrepared && _preparingPath != currentPath)))
         {
+            _videoPlayer.RemovePrepareCompletedEventHandler(ConfigChangedPrepareHandler);
             _videoPlayer.AddPrepareCompletedEventHandler(ConfigChangedPrepareHandler);
             PrepareVideo(config);
         }
@@ -880,8 +908,6 @@ public class PlaybackManager : MonoBehaviour
             _videoPlayer.HideScreenBody();
         else
             _videoPlayer.ShowScreenBody();
-
-        // if (_activeScene == Scene.SoloGameplay) EnvironmentController.VideoConfigSceneModifications(_videoConfig);
     }
 
     private bool IsReadyForSongStart(DiContainer? container, float heldSeconds)
@@ -938,6 +964,8 @@ public class PlaybackManager : MonoBehaviour
         _lightManager = _lightManagerFactory.Create(gameObject);
         _lightManager.Startup(_videoPlayer);
         OnMenuSceneLoaded();
+        if (_selectionService.Current != null)
+            SetSelectedLevel(_selectionService.CurrentLevel, _selectionService.Current);
         if (_settingsManager == null)
         {
             StartCoroutine(OnMenuSceneLoadedFreshCoroutine());
@@ -960,6 +988,9 @@ public class PlaybackManager : MonoBehaviour
 
     private void OnPrepareComplete(VideoPlayer player)
     {
+        _preparingPath = null;
+        if (string.IsNullOrEmpty(player.url) || player.url != _videoConfig?.ResolvedPath || !player.isPrepared) return;
+
         if (_offsetAfterPrepare > 0)
         {
             var offset = (DateTime.Now - _audioSourceStartTime).TotalSeconds * TargetVideoSpeed + _offsetAfterPrepare;
@@ -1413,35 +1444,35 @@ public class PlaybackManager : MonoBehaviour
         ResyncVideo();
     }
 
-    private void VideoPlayerErrorReceived(string message)
+    private void VideoPlayerErrorReceived(string message, string? failingPath, bool ambiguous)
     {
-        // An offset seek may hold the preview audio paused until the next video frame, which won't come now
+        // An offset seek may hold the preview audio paused until the next video frame.
         if (_videoPlayer.IsSyncing) EndResyncAudioPause();
-        // The path the player failed on. Read it before anything below changes the player.
-        var failedUrl = _videoPlayer.Url;
-        StopPlayback();
-
-        // GetVideoPathForFormat returns null when the selected video's file is missing, so a deleted file never counts
-        // as the selected video's own.
-        var ownPath = _videoConfig?.GetVideoPathForFormat(_config.Format);
-        var isOwnFile = string.IsNullOrEmpty(failedUrl) ||
-                        string.Equals(failedUrl, ownPath, StringComparison.OrdinalIgnoreCase);
-
-        // A path that failed must not stay on the player. The next load's Pause() would try it again, and that error would
-        // stop the next load. Selecting or retrying the video loads it again from PrepareVideo.
-        if (!string.IsNullOrEmpty(failedUrl))
+        if (ambiguous)
         {
-            _loggingService.Warn($"Unloading the video file that failed to play: {failedUrl}");
-            _videoPlayer.UnloadVideo();
+            _loggingService.Warn("Video error during a file switch, not attributed: " + message);
+            return;
         }
 
-        if (_videoConfig == null) return;
-
-        _videoConfig.UpdateDownloadState(_config.Format);
-        if (!isOwnFile)
+        failingPath ??= _videoPlayer.Url;
+        if (string.IsNullOrEmpty(failingPath))
         {
-            // The selected video's status comes from UpdateDownloadState above (for example "Not downloaded").
-            _loggingService.Warn("The playback error was for a different file than the selected video's; not marking it");
+            _loggingService.Warn("Video error without a file: " + message);
+            return;
+        }
+
+        if (!VideoPathsEqual(failingPath, _videoPlayer.Url))
+        {
+            _loggingService.Warn($"Ignored stale video error for {failingPath}: {message}");
+            return;
+        }
+
+        StopPlayback();
+        UnloadVideo();
+        _previewWaitingForVideoPlayer = true;
+        if (_videoConfig == null || !VideoPathsEqual(failingPath, _videoConfig.ResolvedPath))
+        {
+            _loggingService.Warn("The playback error was for a different file than the selected video's.");
             return;
         }
 
@@ -1453,7 +1484,17 @@ public class PlaybackManager : MonoBehaviour
         else
             _videoConfig.ErrorMessage += " See logs for details.";
 
-        // _videoMenu.SetupLevelDetailView(VideoConfig);
+        PlaybackError?.Invoke(_videoConfig);
+
+    }
+
+    private static bool VideoPathsEqual(string? first, string? second)
+    {
+        if (string.IsNullOrEmpty(first) || string.IsNullOrEmpty(second))
+            return string.Equals(first, second, StringComparison.OrdinalIgnoreCase);
+
+        try { return string.Equals(Path.GetFullPath(first!), Path.GetFullPath(second!), StringComparison.OrdinalIgnoreCase); }
+        catch (Exception) { return string.Equals(first, second, StringComparison.OrdinalIgnoreCase); }
     }
 
     #endregion
@@ -1727,6 +1768,7 @@ public class PlaybackManager : MonoBehaviour
     private IEnumerator PrepareVideoCoroutine(VideoConfig video)
     {
         _videoConfig = video;
+        var generation = video.SelectionGeneration;
 
         // A player still pointing at a file that has since been deleted would load it again on Pause() and fail. The error
         // handler would then stop this load before it sets the new URL.
@@ -1751,7 +1793,7 @@ public class PlaybackManager : MonoBehaviour
         SetVideoPlayerScreenShaderParameters(video);
         _videoPlayer.SetBloomIntensity(video.bloom);
 
-        var videoPath = video.GetVideoPathForFormat(_config.Format);
+        var videoPath = video.ResolvedPath;
         if (videoPath == null)
         {
             _loggingService.Debug("Video file with desired format not found, stopping prepare");
@@ -1760,20 +1802,35 @@ public class PlaybackManager : MonoBehaviour
         }
         _loggingService.Info($"Loading video: {videoPath}");
 
-        var videoFileInfo = new FileInfo(videoPath);
-        var timeout = new DownloadTimeout(0.25f);
         if (_videoPlayer.Url != videoPath)
-            yield return new WaitUntil(() =>
-                !TheaterFileHelpers.IsFileLocked(videoFileInfo) || timeout.HasTimedOut);
-
-        timeout.Stop();
-        if (timeout.HasTimedOut && TheaterFileHelpers.IsFileLocked(videoFileInfo))
-            _loggingService.Warn("Video file locked: " + videoPath);
+        {
+            var availability = Task.Run(() => WaitForMediaFile(videoPath));
+            yield return new WaitUntil(() => availability.IsCompleted);
+            if (!ReferenceEquals(_videoConfig, video) || generation != video.SelectionGeneration) yield break;
+            if (availability.IsFaulted) _loggingService.Warn(availability.Exception!);
+        }
 
         _videoPlayer.Url = videoPath;
+        _preparingPath = videoPath;
         _videoPlayer.Prepare();
         // Prepare raises the stopped event, which resets the limiter. The test still owns the screen until Play.
         if (_whiteTestShown) _lightManager.ShowWhiteTest(true);
+    }
+
+    private void WaitForMediaFile(string path)
+    {
+        var file = new FileInfo(path);
+        var timer = Stopwatch.StartNew();
+        while (TheaterFileHelpers.IsFileLocked(file))
+        {
+            if (timer.ElapsedMilliseconds >= 250)
+            {
+                _loggingService.Warn("Video file locked: " + path);
+                return;
+            }
+
+            System.Threading.Thread.Sleep(25);
+        }
     }
 
     #endregion
@@ -1898,6 +1955,8 @@ public class PlaybackManager : MonoBehaviour
             _loggingService.Debug("Starting preview");
             IsPreviewPlaying = true;
             var generation = _previewGeneration;
+            var video = _videoConfig;
+            var selectionGeneration = video.SelectionGeneration;
 
             if (_videoPlayer.IsPlaying) StopPlayback();
 
@@ -1919,7 +1978,8 @@ public class PlaybackManager : MonoBehaviour
                 _loggingService.Debug($"Preview start time: {startTime}, offset: {_videoConfig.GetOffsetInSec()}");
                 var audioClip = await VideoLoader.GetAudioClipForLevel(_currentLevel);
                 // Stopped (or stopped and restarted) while the clip loaded: that newer call owns the preview now
-                if (generation != _previewGeneration) return;
+                if (generation != _previewGeneration || !ReferenceEquals(_videoConfig, video) ||
+                    selectionGeneration != video.SelectionGeneration) return;
                 if (audioClip != null)
                     _songPreviewPlayer.CrossfadeTo(audioClip, -5f, startTime,
                         _currentLevel.songDuration, null);
@@ -1929,7 +1989,8 @@ public class PlaybackManager : MonoBehaviour
             catch (Exception e)
             {
                 _loggingService.Error(e);
-                IsPreviewPlaying = false;
+                if (generation == _previewGeneration && ReferenceEquals(_videoConfig, video) &&
+                    selectionGeneration == video.SelectionGeneration) IsPreviewPlaying = false;
                 return;
             }
 
@@ -2036,6 +2097,7 @@ public class PlaybackManager : MonoBehaviour
 
         _currentLevel = level;
         _videoConfig = config;
+        _selectedMediaPath = config?.ResolvedPath;
         _loggingService.Debug($"Selected Level: {level?.levelID ?? "null"}");
 
         if (_videoConfig == null)

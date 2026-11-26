@@ -1,6 +1,7 @@
 using System;
 using System.Diagnostics;
 using System.Reflection;
+using System.Text.RegularExpressions;
 using System.Threading.Tasks;
 using BeatSaberTheater.Screen.Interfaces;
 using BeatSaberTheater.Util;
@@ -55,7 +56,16 @@ public class CustomVideoPlayer : MonoBehaviour
     private bool _waitingForFadeOut;
 
     internal event Action? stopped;
-    private event Action<string>? VideoPlayerErrorReceivedEvent;
+    private static readonly Regex[] ErrorPaths =
+    {
+        new(@"VideoPlayer cannot play url : (?<p>.+)$"),
+        new(@"Can't play movie \[(?<p>.*)\]"),
+        new(@"while reading (?<p>.+)$")
+    };
+
+    private float _currentUrlAssignedAt = float.NegativeInfinity;
+    private float _previousUrlAssignedAt = float.NegativeInfinity;
+    private event Action<string, string?, bool>? VideoPlayerErrorReceivedEvent;
 
     public float PanStereo
     {
@@ -96,7 +106,18 @@ public class CustomVideoPlayer : MonoBehaviour
     public string Url
     {
         get => _player.url;
-        set => _player.url = value;
+        set
+        {
+            if (!string.Equals(_player.url, value, StringComparison.Ordinal))
+            {
+                _previousUrlAssignedAt = _currentUrlAssignedAt;
+                _currentUrlAssignedAt = Time.realtimeSinceStartup;
+            }
+
+            // Always assign, even the same path: Unity only re-prepares (and raises prepareCompleted) after a url
+            // assignment. Skipping it left a map sharing the already-loaded file with a blank screen.
+            _player.url = value;
+        }
     }
 
     public bool IsPlaying => _player.isPlaying;
@@ -109,7 +130,7 @@ public class CustomVideoPlayer : MonoBehaviour
     [NonSerialized] public bool IsSyncing;
 
     internal void Startup(VideoPlayer.FrameReadyEventHandler frameReadyEventHandler,
-        VideoPlayer.EventHandler preparedCompleteEventHandler, Action<string>? videoPlayerErrorReceivedEvent)
+        VideoPlayer.EventHandler preparedCompleteEventHandler, Action<string, string?, bool>? videoPlayerErrorReceivedEvent)
     {
         _screenManager = new ScreenManager(_config, _curvedSurfaceFactory, _customBloomPrePassFactory, _loggingService);
         CreateScreen();
@@ -157,7 +178,7 @@ public class CustomVideoPlayer : MonoBehaviour
     }
 
     public void Shutdown(VideoPlayer.FrameReadyEventHandler frameReadyEventHandler,
-        VideoPlayer.EventHandler preparedCompleteEventHandler, Action<string>? videoPlayerErrorReceivedEvent)
+        VideoPlayer.EventHandler preparedCompleteEventHandler, Action<string, string?, bool>? videoPlayerErrorReceivedEvent)
     {
         RemoveFrameReadyEventHandler(frameReadyEventHandler);
         _player.prepareCompleted -= preparedCompleteEventHandler;
@@ -193,6 +214,11 @@ public class CustomVideoPlayer : MonoBehaviour
 
     #endregion
 
+    public void RemovePrepareCompletedEventHandler(VideoPlayer.EventHandler handler)
+    {
+        _player.prepareCompleted -= handler;
+    }
+
     public void SetVolumeScale(float volume)
     {
         _volumeScale = volume;
@@ -203,7 +229,7 @@ public class CustomVideoPlayer : MonoBehaviour
         // Nothing is starting once the video is unloaded; a running first-frame timer would block the next Play()
         _player.frameReady -= FirstFrameReady;
         _firstFrameStopwatch.Reset();
-        _player.url = null;
+        Url = null!;
         _player.Prepare();
     }
 
@@ -540,7 +566,18 @@ public class CustomVideoPlayer : MonoBehaviour
             return;
 
         _loggingService.Error("Video player error: " + message);
-        VideoPlayerErrorReceivedEvent?.Invoke(message);
+        string? path = null;
+        foreach (var pattern in ErrorPaths)
+        {
+            var match = pattern.Match(message);
+            if (!match.Success) continue;
+            path = match.Groups["p"].Value;
+            break;
+        }
+
+        var ambiguous = path == null && Time.realtimeSinceStartup - _currentUrlAssignedAt < 2f &&
+                        _currentUrlAssignedAt - _previousUrlAssignedAt < 2f;
+        VideoPlayerErrorReceivedEvent?.Invoke(message, path, ambiguous);
     }
 
     public float GetVideoAspectRatio()

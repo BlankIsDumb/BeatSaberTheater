@@ -6,6 +6,7 @@ using BeatSaberTheater.Harmony.Patches;
 using BeatSaberTheater.Harmony.Signals;
 using BeatSaberTheater.Util;
 using BeatSaberTheater.Video;
+using BeatSaberTheater.Video.Selection;
 using SongCore;
 using UnityEngine;
 using Zenject;
@@ -19,6 +20,7 @@ internal class PlaybackManagerPatchEventMapper : IInitializable, IDisposable
     private readonly EnvironmentManipulator _environmentManipulator;
     private readonly LoggingService _loggingService;
     private readonly PlaybackManager _playbackManager;
+    private readonly VideoSelectionService _selectionService;
     // private readonly VideoMenuUI _videoMenu;
 
     private AudioSource? _activeAudioSource;
@@ -30,13 +32,14 @@ internal class PlaybackManagerPatchEventMapper : IInitializable, IDisposable
         TheaterCoroutineStarter coroutineStarter,
         EnvironmentManipulator environmentManipulator,
         LoggingService loggingService,
-        PlaybackManager playbackManager)
+        PlaybackManager playbackManager, VideoSelectionService selectionService)
     {
         _config = config;
         _coroutineStarter = coroutineStarter;
         _environmentManipulator = environmentManipulator;
         _loggingService = loggingService;
         _playbackManager = playbackManager;
+        _selectionService = selectionService;
         // _videoMenu = videoMenuUI;
     }
 
@@ -142,7 +145,7 @@ internal class PlaybackManagerPatchEventMapper : IInitializable, IDisposable
         //Wrap all of it in try/catch so an exception would not prevent the player from playing songs
         try
         {
-            var video = _playbackManager.GetVideoConfig();
+            var video = _selectionService.EnsureGameplaySelection(beatmapLevel, beatmapKey);
             Events.InvokeSceneTransitionEvents(_config, video);
             // _videoMenu.SetSelectedLevel(beatmapLevel);
 

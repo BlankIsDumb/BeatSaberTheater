@@ -2,7 +2,7 @@
 using System.Collections.Generic;
 using System.Linq;
 using System.Text.RegularExpressions;
-using BeatSaberTheater.Video.Config;
+using BeatSaberTheater.Library;
 
 namespace BeatSaberTheater.Settings;
 
@@ -22,21 +22,15 @@ public static class VideoQuality
         return (int)mode + "p";
     }
 
-    public static string ToYoutubeDLFormat(VideoConfig config, Mode quality)
+    public static string ToYoutubeDLFormat(VideoSource source, Mode quality)
     {
-        string? qualityString;
-        if (config.videoUrl == null || config.videoUrl.StartsWith("https://www.youtube.com/watch"))
-            qualityString = $"bestvideo[height<={(int)quality}][vcodec*=avc1]+bestaudio[acodec*=mp4]";
-        else if (config.videoUrl.StartsWith("https://vimeo.com/"))
-            qualityString = $"bestvideo[height<={(int)quality}][vcodec*=avc1]+bestaudio[acodec*=mp4]";
-        else if (config.videoUrl.StartsWith("https://www.bilibili.com"))
-            qualityString = $"bestvideo[height<={(int)quality}][vcodec*=avc1]+bestaudio[acodec*=mp4]";
-        else if (config.videoUrl.StartsWith("https://www.facebook.com"))
-            qualityString = "mp4";
-        else
-            qualityString = $"best[height<={(int)quality}][vcodec*=avc1]";
-
-        return qualityString;
+        var url = source.DownloadUrl;
+        if (source.IsYouTubeHost || url?.StartsWith("https://vimeo.com/", StringComparison.Ordinal) == true ||
+            url?.StartsWith("https://www.bilibili.com/", StringComparison.Ordinal) == true)
+            return $"bestvideo[height<={(int)quality}][vcodec*=avc1]+bestaudio[acodec*=mp4]";
+        if (url?.StartsWith("https://www.facebook.com/", StringComparison.Ordinal) == true)
+            return "mp4";
+        return $"best[height<={(int)quality}][vcodec*=avc1]";
     }
 
     // Native VP9 video with AAC audio, so the download can be merged into an mp4 without transcoding

@@ -1,6 +1,5 @@
 using System;
 using BeatSaberPlaylistsLib.Types;
-using BeatSaberTheater.Settings;
 using BeatSaberTheater.Video.Config;
 using Newtonsoft.Json;
 
@@ -29,17 +28,16 @@ public static class PlaylistSongUtils
     /// <summary>
     /// Do not call this method without checking if BeatSaberPlaylistsLib is installed with <see cref="InstalledMods"/>
     /// </summary>
-    public static bool TryGetPlaylistLevelConfig(this BeatmapLevel? beatmapLevel, string levelPath, VideoFormats.Format format,
-        out VideoConfig? videoConfig)
+    public static bool TryGetPlaylistLevelConfig(this BeatmapLevel? beatmapLevel, out VideoConfig? videoConfig)
     {
         return (videoConfig =
-            beatmapLevel is PlaylistLevel playlistLevel ? playlistLevel.TryLoadConfig(levelPath, format) : null) != null;
+            beatmapLevel is PlaylistLevel playlistLevel ? playlistLevel.TryLoadConfig() : null) != null;
     }
 
     /// <summary>
     /// Do not call this method without checking if BeatSaberPlaylistsLib is installed with <see cref="InstalledMods"/>
     /// </summary>
-    private static VideoConfig? TryLoadConfig(this PlaylistLevel playlistLevel, string levelPath, VideoFormats.Format format)
+    private static VideoConfig? TryLoadConfig(this PlaylistLevel playlistLevel)
     {
         var playlistSong = playlistLevel.playlistSong;
         if (playlistSong.TryGetCustomData("theater", out var theaterData) ||
@@ -64,13 +62,10 @@ public static class PlaylistSongUtils
                 return null;
             }
 
-            videoConfig.LevelDir = levelPath;
-            videoConfig.UpdateDownloadState(format);
-
             return videoConfig;
         }
 
-        Plugin._log.Error($"No config exists for {playlistSong.Name}:");
+        Plugin._log.Debug($"No config exists for {playlistSong.Name}:");
         return null;
     }
 }

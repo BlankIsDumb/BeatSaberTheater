@@ -1,11 +1,13 @@
 ﻿using BeatSaberTheater.Environment;
 using BeatSaberTheater.Environment.Factories;
 using BeatSaberTheater.Environment.Interfaces;
+using BeatSaberTheater.Library;
 using BeatSaberTheater.Playback;
 using BeatSaberTheater.Screen;
 using BeatSaberTheater.Screen.Factories;
 using BeatSaberTheater.Screen.Interfaces;
 using BeatSaberTheater.Video;
+using BeatSaberTheater.Video.Selection;
 using Zenject;
 
 namespace BeatSaberTheater.Installers;
@@ -25,6 +27,9 @@ internal class VideoPlaybackInstaller : Installer
     {
         // Playback Dependencies
         Container.BindInterfacesAndSelfTo<VideoLoader>().AsSingle();
+        Container.Bind<AssetLibrary>().AsSingle();
+        Container.BindInterfacesAndSelfTo<DownloadRegistry>().AsSingle();
+        Container.BindInterfacesAndSelfTo<VideoSelectionService>().AsSingle();
         Container.BindInterfacesAndSelfTo<EasingHandler>().AsSingle();
 
         // Component Factories

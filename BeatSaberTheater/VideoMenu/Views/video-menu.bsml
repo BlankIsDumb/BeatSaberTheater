@@ -26,7 +26,7 @@
                                       hover-hint='Display settings' on-click='on-display-settings-action'/>
                     <button-with-icon id='delete-config-button' icon='BeatSaberTheater.Resources.trash.png'
                                       text=' ' horizontal-fit='PreferredSize' vertical-fit='PreferredSize'
-                                      hover-hint='Delete video configuration&#xD;&#xA;&#xD;&#xA;(will also delete the video if downloaded)'
+                                      hover-hint='Remove your video settings for this map. The video file is kept.'
                                       on-click='on-delete-config-action'/>
                 </horizontal>
             </horizontal>
@@ -40,7 +40,7 @@
                           text='Author Name'></text>
                     <text id='video-duration' font-size='3' align='Left' overflow-mode='Ellipsis' text='4:20'></text>
                     <text id='video-status' align='Left' color='red' text='Not downloaded'></text>
-                    <button id='delete-video-button' text='Delete Video' on-click='on-delete-video-action'/>
+                    <button id='delete-video-button' text='Delete Video' hover-hint=' ' on-click='on-delete-video-action'/>
                 </vertical>
             </horizontal>
 
@@ -144,6 +144,28 @@
                     </horizontal>
                 </vertical>
                 <button id='auto-sync-close' text='Close' on-click='on-auto-sync-close'/>
+            </vertical>
+        </modal>
+        <modal id='delete-video-modal' show-event='show-delete-video' hide-event='hide-delete-video'
+               click-off-closes='true' move-to-center='true' size-delta-x='80' size-delta-y='34'>
+            <vertical pad='3' spacing='2' child-expand-height='false' vertical-fit='PreferredSize' preferred-width='80'>
+                <text font-size='3.5' align='Center' word-wrapping='true'
+                      text='Delete this video file? Every map that uses it will need to download it again.'/>
+                <horizontal spacing='2'>
+                    <button text='Delete' on-click='on-delete-video-confirm'/>
+                    <button text='Cancel' on-click='on-delete-video-cancel'/>
+                </horizontal>
+            </vertical>
+        </modal>
+        <modal id='trash-wip-modal' show-event='show-trash-wip' hide-event='hide-trash-wip'
+               click-off-closes='true' move-to-center='true' size-delta-x='80' size-delta-y='38'>
+            <vertical pad='3' spacing='2' child-expand-height='false' vertical-fit='PreferredSize' preferred-width='80'>
+                <text font-size='3.5' align='Center' word-wrapping='true'
+                      text="Delete this WIP map's video config file? Any screen or environment settings in it are lost. The video file is kept."/>
+                <horizontal spacing='2'>
+                    <button text='Delete' on-click='on-trash-wip-confirm'/>
+                    <button text='Cancel' on-click='on-trash-wip-cancel'/>
+                </horizontal>
             </vertical>
         </modal>
     </bg>

@@ -1,147 +1,115 @@
 ﻿using System;
-using System.Collections;
-using System.Collections.Generic;
 using System.Diagnostics;
+using System.Text;
+using System.Threading.Tasks;
 using BeatSaberTheater.Download;
+using BeatSaberTheater.Library;
 using BeatSaberTheater.Util;
 using IPA.Utilities.Async;
-using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
-using UnityEngine;
 
 namespace BeatSaberTheater.Services;
 
-internal class SearchService : YoutubeDLServiceBase
+internal sealed class SearchService : YoutubeDLServiceBase
 {
-    public readonly List<YTResult> SearchResults = new();
-    private Coroutine? _searchCoroutine;
-    private Process? _searchProcess;
+    private sealed class SearchRun
+    {
+        public volatile bool Cancelled;
+    }
+
+    private SearchRun? _active;
 
     public event Action<YTResult>? SearchProgress;
     public event Action? SearchFinished;
 
-    private readonly TheaterCoroutineStarter _coroutineStarter;
-
-    public SearchService(PluginConfig config, TheaterCoroutineStarter coroutineStarter, LoggingService loggingService,
-        YtDlpUpdateService ytDlpUpdateService)
+    public SearchService(PluginConfig config, LoggingService loggingService, YtDlpUpdateService ytDlpUpdateService)
         : base(loggingService, ytDlpUpdateService, config)
     {
-        _coroutineStarter = coroutineStarter;
     }
 
     public void Search(string query)
     {
-        if (_searchCoroutine != null) _coroutineStarter.StopCoroutine(_searchCoroutine);
-
-        _searchCoroutine = _coroutineStarter.StartCoroutine(SearchCoroutine(query));
+        StopSearch();
+        var run = new SearchRun();
+        _active = run;
+        var seconds = _config.SearchTimeoutSeconds;
+        _ = Task.Run(() => RunSearch(run, query, TimeSpan.FromSeconds(seconds)));
     }
 
-    private IEnumerator SearchCoroutine(string query, int expectedResultCount = 20)
+    private void RunSearch(SearchRun run, string query, TimeSpan timeout)
     {
-        if (IsProcessRunning(_searchProcess)) DisposeProcess(_searchProcess);
-
-        SearchResults.Clear();
-        _loggingService.Debug($"Starting search with query {query}");
-
-        var searchProcessArguments = $"\"ytsearch{expectedResultCount}:{query}\"" +
-                                     " -j" + //Instructs yt-dl to return json data without downloading anything
-                                     " -i"; //Ignore errors
-
-        _searchProcess = CreateProcess(searchProcessArguments);
-
-        _searchProcess.OutputDataReceived += (sender, e) =>
-            UnityMainThreadTaskScheduler.Factory.StartNew(delegate { SearchProcessDataReceived(e); });
-
-        _searchProcess.Exited += (sender, e) =>
-            UnityMainThreadTaskScheduler.Factory.StartNew(delegate
+        try
+        {
+            if (run.Cancelled) return;
+            var arguments = JobProcessGroup.QuoteArg($"ytsearch20:{query}") + " -j -i --encoding utf-8";
+            var errors = new StringBuilder();
+            using var process = CreateProcess(arguments);
+            using var group = new JobProcessGroup(_loggingService);
+            process.StartInfo.StandardOutputEncoding = Encoding.UTF8;
+            process.StartInfo.StandardErrorEncoding = Encoding.UTF8;
+            process.OutputDataReceived += (_, e) =>
             {
-                SearchProcessExited((Process)sender);
-            });
-
-        _loggingService.Info(
-            $"Starting youtube-dl process with arguments: \"{_searchProcess.StartInfo.FileName}\" {_searchProcess.StartInfo.Arguments}");
-
-        StartProcessThreaded(_searchProcess);
-
-        var startProcessTimeout = new DownloadTimeout(10);
-        yield return new WaitUntil(() => IsProcessRunning(_searchProcess) || startProcessTimeout.HasTimedOut);
-        startProcessTimeout.Stop();
-
-        var timeout = new DownloadTimeout(_config.SearchTimeoutSeconds);
-        yield return new WaitUntil(() => !IsProcessRunning(_searchProcess) || timeout.HasTimedOut);
-        timeout.Stop();
-
-        SearchFinished?.Invoke();
-        DisposeProcess(_searchProcess);
-    }
-
-    private void SearchProcessDataReceived(DataReceivedEventArgs e)
-    {
-        var output = e.Data?.Trim() ?? string.Empty;
-        if (string.IsNullOrWhiteSpace(output)) return;
-
-        if (output.Contains("yt command exited"))
-        {
-            _loggingService.Debug("Done with Youtube Search, Processing...");
-            return;
-        }
-
-        if (output.Contains("yt command"))
-        {
-            _loggingService.Debug($"Running with {output}");
-            return;
-        }
-
-        var ytResult = ParseSearchResult(output);
-        if (ytResult == null) return;
-
-        SearchResults.Add(ytResult);
-        SearchProgress?.Invoke(ytResult);
-    }
-
-    private YTResult? ParseSearchResult(string searchResultJson)
-    {
-        if (!(JsonConvert.DeserializeObject(searchResultJson) is JObject result))
-        {
-            _loggingService.Error("Failed to deserialize " + searchResultJson);
-            return null;
-        }
-
-        if (result["id"] == null)
-        {
-            _loggingService.Warn("YT search result had no ID, skipping");
-            return null;
-        }
-
-        return new YTResult(result);
-    }
-
-    private void SearchProcessExited(Process process)
-    {
-        try { process.WaitForExit(); } catch { /* ignore */ }
-
-        var exitCode = process.ExitCode;
-        _loggingService.Info($"Search process exited with exitcode {exitCode}");
-
-        if (exitCode != 0)
-        {
-            string stderr = string.Empty;
-            try { stderr = process.StandardError.ReadToEnd(); } catch { /* ignore */ }
-
-            if (!string.IsNullOrWhiteSpace(stderr))
+                if (e.Data is not { } line || run.Cancelled) return;
+                UnityMainThreadTaskScheduler.Factory.StartNew(() =>
+                {
+                    if (ReferenceEquals(_active, run)) SearchProcessDataReceived(line);
+                });
+            };
+            process.ErrorDataReceived += (_, e) =>
             {
-                _loggingService.Error("yt-dlp search stderr output:");
-                _loggingService.Error(stderr.Trim());
+                if (e.Data != null) errors.AppendLine(e.Data);
+            };
+
+            _loggingService.Info($"Starting video search for {query}");
+            group.Start(process);
+            process.BeginOutputReadLine();
+            process.BeginErrorReadLine();
+            var timer = Stopwatch.StartNew();
+            while (!process.WaitForExit(100))
+            {
+                if (!run.Cancelled && timer.Elapsed < timeout) continue;
+                group.Terminate();
+                break;
             }
-        }
 
-        SearchFinished?.Invoke();
-        DisposeProcess(process);
-        _searchProcess = null;
+            process.WaitForExit();
+            // A stopped search (Download pressed, new search, Back) is terminated with exit code 1; that isn't a failure
+            if (run.Cancelled) _loggingService.Info("Search stopped");
+            else _loggingService.Info($"Search process exited with exit code {process.ExitCode}");
+            if (!run.Cancelled && process.ExitCode != 0 && errors.Length != 0)
+                _loggingService.Error(errors.ToString());
+        }
+        catch (Exception e) { _loggingService.Error(e); }
+        finally
+        {
+            UnityMainThreadTaskScheduler.Factory.StartNew(() =>
+            {
+                if (!ReferenceEquals(_active, run)) return;
+                _active = null;
+                SearchFinished?.Invoke();
+            });
+        }
+    }
+
+    private void SearchProcessDataReceived(string line)
+    {
+        var output = line.Trim();
+        if (!output.StartsWith("{", StringComparison.Ordinal)) return;
+
+        try
+        {
+            var result = JObject.Parse(output);
+            if (result["id"] != null) SearchProgress?.Invoke(new YTResult(result));
+        }
+        catch (Exception e)
+        {
+            _loggingService.Debug($"Could not read a video search result: {e.Message}");
+        }
     }
 
     internal void StopSearch()
     {
-        DisposeProcess(_searchProcess);
+        if (_active is { } run) run.Cancelled = true;
+        _active = null;
     }
 }

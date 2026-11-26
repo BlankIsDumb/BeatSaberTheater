@@ -1,3 +1,4 @@
+using BeatSaberTheater.Video.Selection;
 using System;
 using System.Collections.Generic;
 using BeatSaberMarkupLanguage.Attributes;
@@ -15,6 +16,7 @@ internal class TheaterSettingsViewController
 {
     [Inject] private LoggingService _loggingService = null!;
     [Inject] private PluginConfig _config = null!;
+    [Inject] private VideoSelectionService _selectionService = null!;
     [Inject] private DisplaySettings _displaySettings = null!;
     [UIParams] private readonly BSMLParserParams? _parserParams = null;
 
@@ -133,7 +135,13 @@ internal class TheaterSettingsViewController
     public string Format
     {
         get => VideoFormats.ToName(_config.Format);
-        set => _config.Format = VideoFormats.FromName(value);
+        set
+        {
+            var format = VideoFormats.FromName(value);
+            if (_config.Format == format) return;
+            _config.Format = format;
+            _selectionService.OnFormatChanged();
+        }
     }
 
     [UIValue("download-timeout-seconds")]
