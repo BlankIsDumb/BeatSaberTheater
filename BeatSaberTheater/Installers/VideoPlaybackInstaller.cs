@@ -30,6 +30,7 @@ internal class VideoPlaybackInstaller : Installer
         Container.Bind<AssetLibrary>().AsSingle();
         Container.BindInterfacesAndSelfTo<DownloadRegistry>().AsSingle();
         Container.BindInterfacesAndSelfTo<VideoSelectionService>().AsSingle();
+        Container.Bind<LibraryCatalog>().AsSingle();
         Container.BindInterfacesAndSelfTo<EasingHandler>().AsSingle();
 
         // Component Factories

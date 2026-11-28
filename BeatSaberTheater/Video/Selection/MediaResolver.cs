@@ -10,10 +10,7 @@ internal static class MediaResolver
 {
     public static Resolution Resolve(VideoConfig effective, Format format, AssetLibrary library, DownloadRegistry registry)
     {
-        if (effective.DownloadedFormats.TryGetValue(format, out var path) && path != null && IsMatchingFile(path, format))
-            return ExplicitMedia(path, format);
-        if (effective.Source.ExplicitPath is { } explicitPath && IsMatchingFile(explicitPath, format))
-            return ExplicitMedia(explicitPath, format);
+        if (ExplicitMediaPath(effective, format) is { } path) return ExplicitMedia(path, format);
 
         var source = effective.Source;
         if (source.AssetKey is { } key)
@@ -33,6 +30,14 @@ internal static class MediaResolver
             VideoSourceKind.Unsupported => new Resolution(ResolveState.Unsupported, format, message: "Video site not supported"),
             _ => new Resolution(ResolveState.None, format)
         };
+    }
+
+    internal static string? ExplicitMediaPath(VideoConfig effective, Format format)
+    {
+        if (effective.DownloadedFormats.TryGetValue(format, out var path) && path != null && IsMatchingFile(path, format))
+            return path;
+        return effective.Source.ExplicitPath is { } explicitPath && IsMatchingFile(explicitPath, format)
+            ? explicitPath : null;
     }
 
     private static bool IsMatchingFile(string path, Format format) =>

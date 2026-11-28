@@ -18,6 +18,7 @@ using BeatSaberTheater.Video.Config;
 using BeatSaberTheater.Video.Selection;
 using BS_Utils.Gameplay;
 using BS_Utils.Utilities;
+using IPA.Utilities.Async;
 using Unity.Profiling;
 using UnityEngine;
 using UnityEngine.SceneManagement;
@@ -806,8 +807,8 @@ public class PlaybackManager : MonoBehaviour
             var videoPath = _videoConfig?.ResolvedPath;
             _loggingService.Info("No video configured or video is not playable: " + videoPath);
 
-            if (_config.CoverEnabled && (_videoConfig?.forceEnvironmentModifications == null ||
-                                         _videoConfig.forceEnvironmentModifications == false))
+            if (_config.CoverEnabled && !_selectionService.IsTurnedOff &&
+                _videoConfig?.forceEnvironmentModifications != true)
                 ShowSongCover().LogErrors(_loggingService, "Showing song cover");
             return;
         }
@@ -2122,13 +2123,22 @@ public class PlaybackManager : MonoBehaviour
 
     private async Task ShowSongCover()
     {
-        if (_currentLevel == null) return;
+        if (_currentLevel is not { } level) return;
+        var generation = _selectionService.Generation;
 
         try
         {
-            var coverSprite = await _currentLevel.previewMediaData.GetCoverSpriteAsync();
-            _videoPlayer.SetCoverTexture(coverSprite.texture);
-            _videoPlayer.FadeIn();
+            var coverSprite = await level.previewMediaData.GetCoverSpriteAsync();
+            await UnityMainThreadTaskScheduler.Factory.StartNew(() =>
+            {
+                if (_activeScene != Scene.SoloGameplay || _currentLevel != level ||
+                    _selectionService.Generation != generation || _selectionService.IsTurnedOff ||
+                    !_config.TheaterActive || !_config.CoverEnabled || _videoConfig?.IsPlayable == true ||
+                    _videoConfig?.forceEnvironmentModifications == true) return;
+
+                _videoPlayer.SetCoverTexture(coverSprite.texture);
+                _videoPlayer.FadeIn();
+            });
         }
         catch (Exception e)
         {

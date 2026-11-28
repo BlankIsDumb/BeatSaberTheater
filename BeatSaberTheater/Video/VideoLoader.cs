@@ -13,6 +13,7 @@ using BeatSaberTheater.Util;
 using BeatSaberTheater.Video.Config;
 using Newtonsoft.Json;
 using SongCore;
+using SongCore.Data;
 using UnityEngine;
 using Zenject;
 
@@ -103,7 +104,7 @@ public class VideoLoader(LoggingService _loggingService, CustomLevelLoader _cust
         Plugin._log.Debug($"Indexing took {stopwatch.ElapsedMilliseconds} ms");
     }
 
-    private static List<BeatmapLevel> GetOfficialMaps()
+    internal static List<BeatmapLevel> GetOfficialMaps()
     {
         var officialMaps = new List<BeatmapLevel>();
 
@@ -135,10 +136,26 @@ public class VideoLoader(LoggingService _loggingService, CustomLevelLoader _cust
         else MapsWithVideo.TryRemove(levelId, out _);
     }
 
-    public static string GetConfigPath(string levelPath)
+    public static string GetConfigPath(string levelPath) => GetConfigPath(levelPath, strict: false);
+
+    internal static string GetConfigPath(string levelPath, bool strict)
     {
         var legacyConfigPath = Path.Combine(levelPath, LEGACY_CONFIG_FILENAME);
-        if (File.Exists(legacyConfigPath)) return legacyConfigPath;
+        if (strict)
+        {
+            // A legacy file must not be mistaken for absence when checking usage or updating a WIP config.
+            try
+            {
+                File.GetAttributes(legacyConfigPath);
+                return legacyConfigPath;
+            }
+            catch (FileNotFoundException) { }
+            catch (DirectoryNotFoundException) { }
+        }
+        else if (File.Exists(legacyConfigPath))
+        {
+            return legacyConfigPath;
+        }
 
         return Path.Combine(levelPath, CONFIG_FILENAME);
     }
@@ -205,41 +222,60 @@ public class VideoLoader(LoggingService _loggingService, CustomLevelLoader _cust
         return MapsWithVideo.ContainsKey(level.levelID);
     }
 
-    public string? GetMapPath(BeatmapLevel level)
+    public string? GetMapPath(BeatmapLevel level, bool quiet = false)
     {
         // OST/base-game levels aren't custom levels and have no entry here
         if (!_customLevelLoader._loadedBeatmapSaveData.TryGetValue(level.levelID, out var loadedSaveData))
             return null;
 
         var mapPath = loadedSaveData.customLevelFolderInfo.folderPath;
-        _loggingService.Debug($"Found map: {mapPath}");
+        if (!quiet) _loggingService.Debug($"Found map: {mapPath}");
 
         return mapPath;
     }
 
     public static string GetTheaterLevelPath(BeatmapLevel level) => LibraryPaths.PrimaryBindingDir(level);
 
-    internal VideoConfig? LoadConfig(string configPath)
+    internal static bool IsWipFolder(string? path) => path != null &&
+        (path.Contains(WIP_MAPS_FOLDER) || Loader.SeparateSongFolders.Any(folder =>
+            (folder.SongFolderEntry.Pack == FolderLevelPack.CustomWIPLevels || folder.SongFolderEntry.WIP) &&
+            path.Contains(new DirectoryInfo(folder.SongFolderEntry.Path).Name)));
+
+    internal VideoConfig? LoadConfig(string configPath, bool quiet = false) =>
+        LoadConfig(configPath, quiet, out _);
+
+    internal VideoConfig? LoadConfig(string configPath, bool quiet, out bool failed)
     {
-        if (!File.Exists(configPath)) return null;
+        failed = false;
 
         VideoConfig? videoConfig;
         try
         {
-            _loggingService.Debug($"Config path: {configPath}");
             var json = File.ReadAllText(configPath);
-            _loggingService.Debug($"Config json: {json}");
+            if (!quiet)
+            {
+                _loggingService.Debug($"Config path: {configPath}");
+                _loggingService.Debug($"Config json: {json}");
+            }
             videoConfig = JsonConvert.DeserializeObject<VideoConfig>(json);
+        }
+        catch (Exception e) when (e is FileNotFoundException or DirectoryNotFoundException)
+        {
+            return null;
         }
         catch (Exception e)
         {
+            failed = true;
             _loggingService.Error($"Error parsing video json {configPath}:");
             _loggingService.Error(e);
             return null;
         }
 
         if (videoConfig == null)
+        {
+            failed = true;
             _loggingService.Error($"Deserializing video config at {configPath} failed.");
+        }
 
         return videoConfig;
     }

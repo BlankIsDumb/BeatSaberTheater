@@ -1,0 +1,210 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.IO;
+using System.Linq;
+using System.Threading;
+using System.Threading.Tasks;
+using BeatSaberTheater.Util;
+using BeatSaberTheater.Video;
+using BeatSaberTheater.Video.Config;
+using BeatSaberTheater.Video.Selection;
+using SongCore;
+using Format = BeatSaberTheater.Settings.VideoFormats.Format;
+
+namespace BeatSaberTheater.Library;
+
+internal sealed class LevelEntry(BeatmapLevel level, string? mapDir, bool authoring, bool isCustom)
+{
+    public BeatmapLevel Level { get; } = level;
+    public string? MapDir { get; } = mapDir;
+    public bool Authoring { get; } = authoring;
+    public bool IsCustom { get; } = isCustom;
+}
+
+internal sealed class LibrarySnapshot
+{
+    public IReadOnlyList<LibraryAsset> Assets { get; init; } = Array.Empty<LibraryAsset>();
+    public IReadOnlyDictionary<string, IReadOnlyList<string>> Users { get; init; } =
+        new Dictionary<string, IReadOnlyList<string>>();
+    public ISet<string> UnusedKeys { get; init; } = new HashSet<string>();
+    public int MapsChecked { get; init; }
+    public int MapsSkipped { get; init; }
+    public int MapsUnreadable { get; init; }
+    public int Unreadable { get; init; }
+    public long CaptureMs { get; init; }
+    public long WorkerMs { get; init; }
+    public bool Complete => MapsSkipped == 0 && MapsUnreadable == 0;
+}
+
+internal sealed class LibraryCatalog
+{
+    private static readonly Format[] Formats = (Format[])Enum.GetValues(typeof(Format));
+    private readonly VideoLoader _loader;
+    private readonly AssetLibrary _library;
+    private readonly DownloadRegistry _registry;
+    private readonly LoggingService _log;
+    private long _captureMs;
+
+    public LibraryCatalog(VideoLoader loader, AssetLibrary library, DownloadRegistry registry, PluginConfig config,
+        LoggingService log)
+    {
+        _loader = loader;
+        _library = library;
+        _registry = registry;
+        _log = log;
+    }
+
+    internal IReadOnlyList<LevelEntry> CaptureLevels()
+    {
+        var stopwatch = Stopwatch.StartNew();
+        var levels = new List<LevelEntry>();
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        Add(Loader.CustomLevels.Values, official: false);
+        Add(Loader.CustomWIPLevels.Values, official: false);
+        Add(Loader.CachedWIPLevels.Values, official: false);
+        foreach (var folder in Loader.SeparateSongFolders) Add(folder.Levels.Values, official: false);
+        Add(VideoLoader.GetOfficialMaps(), official: true);
+        _captureMs = stopwatch.ElapsedMilliseconds;
+        return levels;
+
+        void Add(IEnumerable<BeatmapLevel> source, bool official)
+        {
+            foreach (var level in source)
+            {
+                if (!seen.Add(level.levelID)) continue;
+                var mapDir = official ? null : _loader.GetMapPath(level, quiet: true);
+                levels.Add(new LevelEntry(level, mapDir, VideoLoader.IsWipFolder(mapDir), !official));
+            }
+        }
+    }
+
+    internal Task<LibrarySnapshot> LoadAsync(IReadOnlyList<LevelEntry> levels, ISet<string> protectedKeys,
+        CancellationToken token)
+    {
+        // Capture and dispatch run together on the main thread. The worker uses just this snapshot's timing.
+        var captureMs = _captureMs;
+        return Task.Run(() => Scan(levels, protectedKeys, captureMs, token), token);
+    }
+
+    private LibrarySnapshot Scan(IReadOnlyList<LevelEntry> levels, ISet<string> protectedKeys, long captureMs,
+        CancellationToken token)
+    {
+        var stopwatch = Stopwatch.StartNew();
+        var assets = _library.ListAssets(token, out var unreadable).OrderByDescending(asset => asset.NewestUtc).ToArray();
+        var byKey = assets.ToDictionary(asset => asset.Key, StringComparer.Ordinal);
+        var users = new Dictionary<string, List<string>>(StringComparer.Ordinal);
+        var checkedMaps = 0;
+        var skipped = 0;
+        var unreadableMaps = 0;
+        foreach (var entry in levels)
+        {
+            token.ThrowIfCancellationRequested();
+            var mapDir = entry.MapDir;
+            var authoring = entry.Authoring;
+            var wasSkipped = entry.IsCustom && (mapDir == null || !Directory.Exists(mapDir));
+            if (wasSkipped)
+            {
+                skipped++;
+                mapDir = null;
+                authoring = false;
+            }
+
+            var readFailed = false;
+            try
+            {
+                var level = entry.Level;
+                string? bindingDir = null;
+                if (!authoring)
+                {
+                    var primary = LibraryPaths.PrimaryBindingDir(level);
+                    bindingDir = LibraryPaths.ChooseBindingDir(primary, LibraryPaths.FallbackBindingDir(level.levelID));
+                    if (bindingDir != primary)
+                    {
+                        // Exists can hide an access failure. Verify the negative result before trusting bulk delete.
+                        try
+                        {
+                            ProbeBinding(VideoLoader.GetConfigPath(primary, strict: true));
+                            ProbeBinding(Path.Combine(primary, VideoOverlay.FileName));
+                        }
+                        catch (Exception e)
+                        {
+                            readFailed = true;
+                            _log.Debug($"Could not check primary binding for {level.levelID}: {e}");
+                        }
+                    }
+                }
+
+                var layer = LayerReader.Read(_loader, authoring, mapDir, bindingDir, level, null, quiet: true);
+                readFailed |= layer.ReadFailed;
+                if (layer.Config is not { } config) continue;
+
+                config.Kind = layer.Kind;
+                config.Source = VideoSource.Parse(config, layer.SourceDir, layer.Kind is ConfigKind.Mapper or
+                    ConfigKind.Authoring ? LocalBase.Map : LocalBase.Binding);
+                var identity = config.Source.Identity;
+                if (config.IsOverlayBacked && identity != null && bindingDir != null &&
+                    VideoOverlay.TryRead(Path.Combine(bindingDir, VideoOverlay.FileName), out var overlay, null) ==
+                    VideoOverlay.ReadStatus.Ok && overlay!.sourceIdentity == identity && overlay.videoOff) continue;
+
+                var keys = new HashSet<string>(StringComparer.Ordinal);
+                foreach (var format in Formats)
+                {
+                    var path = MediaResolver.ExplicitMediaPath(config, format);
+                    var key = AssetLibrary.KeyFromMediaPath(path);
+                    if (key == null && path == null && config.Source.AssetKey is { } sourceKey &&
+                        byKey.TryGetValue(sourceKey, out var asset) && asset.Media.Any(file => file.Format == format))
+                        key = sourceKey;
+                    if (key != null) keys.Add(key);
+                }
+
+                if (keys.Count == 0) continue;
+                var displayName = level.songName;
+                if (level.allMappers is { Length: > 0 })
+                    displayName += $" ({string.Join(", ", level.allMappers)})";
+                displayName = TheaterFileHelpers.FilterEmoji(displayName);
+                foreach (var key in keys)
+                {
+                    if (!users.TryGetValue(key, out var names)) users.Add(key, names = new List<string>());
+                    names.Add(displayName);
+                }
+            }
+            catch (Exception e)
+            {
+                readFailed = true;
+                _log.Debug($"Could not check {entry.Level.levelID} for library usage: {e}");
+            }
+            finally
+            {
+                if (readFailed) unreadableMaps++;
+                if (!readFailed && !wasSkipped) checkedMaps++;
+            }
+        }
+
+        token.ThrowIfCancellationRequested();
+        var unused = new HashSet<string>(assets.Select(asset => asset.Key)
+            .Where(key => !users.ContainsKey(key) && !protectedKeys.Contains(key) && !_registry.IsKeyBusy(key)),
+            StringComparer.Ordinal);
+        return new LibrarySnapshot
+        {
+            Assets = assets,
+            Users = users.ToDictionary(pair => pair.Key,
+                pair => (IReadOnlyList<string>)pair.Value.OrderBy(name => name, StringComparer.OrdinalIgnoreCase).ToArray(),
+                StringComparer.Ordinal),
+            UnusedKeys = unused,
+            MapsChecked = checkedMaps,
+            MapsSkipped = skipped,
+            MapsUnreadable = unreadableMaps,
+            Unreadable = unreadable,
+            CaptureMs = captureMs,
+            WorkerMs = stopwatch.ElapsedMilliseconds
+        };
+    }
+
+    private static void ProbeBinding(string path)
+    {
+        try { File.GetAttributes(path); }
+        catch (FileNotFoundException) { }
+        catch (DirectoryNotFoundException) { }
+    }
+}

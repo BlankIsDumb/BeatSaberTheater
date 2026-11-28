@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Threading;
 using System.Threading.Tasks;
 using BeatSaberTheater.Download;
 using BeatSaberTheater.Library;
@@ -9,6 +10,7 @@ using BeatSaberTheater.Util;
 using BeatSaberTheater.Video.Config;
 using IPA.Utilities.Async;
 using Newtonsoft.Json;
+using Newtonsoft.Json.Linq;
 using SongCore;
 using SongCore.Data;
 using Zenject;
@@ -16,7 +18,7 @@ using Format = BeatSaberTheater.Settings.VideoFormats.Format;
 
 namespace BeatSaberTheater.Video.Selection;
 
-internal enum SelectionChangeReason { Selected, Rebuilt, FormatChanged, JobProgress, JobEnded, SearchSaved, Trashed, VideoDeleted }
+internal enum SelectionChangeReason { Selected, Rebuilt, FormatChanged, JobProgress, JobEnded, SearchSaved, Trashed, VideoDeleted, TurnedOff, TurnedOn, LibraryChosen }
 
 internal sealed class DeleteVideoTicket
 {
@@ -40,7 +42,6 @@ internal sealed partial class VideoSelectionService : IInitializable, IDisposabl
 {
     internal const string SelectionChangedNote = "The selection changed, so nothing was deleted.";
     internal const string DeleteFailedNote = "Couldn't delete the video. See the log.";
-    private const string OverlayName = "theater-overlay.json";
     private readonly PluginConfig _config;
     private readonly VideoLoader _loader;
     private readonly AssetLibrary _library;
@@ -73,9 +74,10 @@ internal sealed partial class VideoSelectionService : IInitializable, IDisposabl
 
     // The menu retires playback synchronously, after validation and before the worker deletes the file.
     public event Action? BeforeVideoDelete;
-    public event Action<string>? VideoDeleteFailed;
     public BeatmapLevel? CurrentLevel { get; private set; }
     public VideoConfig? Current { get; private set; }
+    public VideoConfig? TurnedOff { get; private set; }
+    public bool IsTurnedOff => Current == null && TurnedOff != null;
     public int Generation { get; private set; }
 
     public void Initialize()
@@ -145,12 +147,12 @@ internal sealed partial class VideoSelectionService : IInitializable, IDisposabl
         if (_config.TheaterActive)
         {
             _mapDir = _editorDir ?? (CurrentLevel == null ? null : _loader.GetMapPath(CurrentLevel));
-            _authoring = _editorDir != null || IsWipFolder(_mapDir);
+            _authoring = _editorDir != null || VideoLoader.IsWipFolder(_mapDir);
             if (!_authoring && CurrentLevel is { } level)
             {
                 _primaryDir = LibraryPaths.PrimaryBindingDir(level);
                 _fallbackDir = LibraryPaths.FallbackBindingDir(level.levelID);
-                _bindingDir = HasBinding(_primaryDir) || !HasBinding(_fallbackDir) ? _primaryDir : _fallbackDir;
+                _bindingDir = LibraryPaths.ChooseBindingDir(_primaryDir, _fallbackDir);
             }
         }
 
@@ -158,114 +160,157 @@ internal sealed partial class VideoSelectionService : IInitializable, IDisposabl
         ArmWatchers();
     }
 
-    private static bool IsWipFolder(string? path) => path != null &&
-        (path.Contains(VideoLoader.WIP_MAPS_FOLDER) || Loader.SeparateSongFolders.Any(folder =>
-            (folder.SongFolderEntry.Pack == FolderLevelPack.CustomWIPLevels || folder.SongFolderEntry.WIP) &&
-            path.Contains(new DirectoryInfo(folder.SongFolderEntry.Path).Name)));
-
-    private static bool HasBinding(string dir) =>
-        File.Exists(VideoLoader.GetConfigPath(dir)) || File.Exists(Path.Combine(dir, OverlayName));
-
     private void Rebuild(SelectionChangeReason reason, bool notify = true)
     {
         Generation++;
-        Current = _config.TheaterActive ? BuildEffective() : null;
+        // BuildEffective can publish the off config only after the old Current has been cleared.
+        Current = TurnedOff = null;
+        if (_config.TheaterActive) Current = BuildEffective();
         ResolveCurrent();
-        _log.Info($"Video selection ({reason}): {Current?.Kind ?? ConfigKind.None}, " +
-                  $"{Current?.Source.Kind ?? VideoSourceKind.None}, {Current?.Resolution.State ?? ResolveState.None}");
+        if (TurnedOff is { } off)
+            _log.Info($"Video selection ({reason}): Off for this map ({off.Kind}, {off.Source.Kind})");
+        else
+            _log.Info($"Video selection ({reason}): {Current?.Kind ?? ConfigKind.None}, " +
+                      $"{Current?.Source.Kind ?? VideoSourceKind.None}, {Current?.Resolution.State ?? ResolveState.None}");
         if (notify) Changed?.Invoke(Current, reason);
     }
 
     private VideoConfig? BuildEffective()
     {
-        VideoConfig? layer = null;
-        var kind = ConfigKind.None;
-        string? file = null;
-        var sourceDir = _bindingDir;
-        if (_authoring && _mapDir != null)
-        {
-            sourceDir = _mapDir;
-            file = VideoLoader.GetConfigPath(_mapDir);
-            layer = _loader.LoadConfig(file);
-            kind = ConfigKind.Authoring;
-        }
-        else if (CurrentLevel is { } level && _bindingDir != null)
-        {
-            file = VideoLoader.GetConfigPath(_bindingDir);
-            layer = _loader.LoadConfig(file);
-            kind = ConfigKind.User;
-            if (layer == null && _mapDir != null)
-            {
-                file = VideoLoader.GetConfigPath(_mapDir);
-                layer = _loader.LoadConfig(file);
-                kind = ConfigKind.Mapper;
-                sourceDir = _mapDir;
-            }
-
-            if (layer == null)
-            {
-                file = null;
-                sourceDir = _bindingDir;
-                if (InstalledMods.BeatSaberPlaylistsLib && _playlistWrapper != null &&
-                    _playlistWrapper.TryGetPlaylistLevelConfig(out layer))
-                {
-                    kind = ConfigKind.Playlist;
-                }
-                else
-                {
-                    layer = _loader.GetConfigFromBundledConfigs(level);
-                    kind = ConfigKind.Bundled;
-                }
-            }
-        }
-
-        if (layer == null) return null;
-        var copy = JsonConvert.DeserializeObject<VideoConfig>(JsonConvert.SerializeObject(layer))!;
+        var layer = LayerReader.Read(_loader, _authoring, _mapDir, _bindingDir, CurrentLevel, _playlistWrapper, quiet: false);
+        if (layer.Config is not { } copy) return null;
+        var kind = layer.Kind;
         copy.Kind = kind;
-        copy.SourceDir = sourceDir;
+        copy.SourceDir = layer.SourceDir;
         copy.BindingDir = _bindingDir;
-        copy.ConfigFilePath = file;
+        copy.ConfigFilePath = layer.ConfigFile;
         copy.IsWipLevel = _authoring;
         copy.LevelId = CurrentLevel?.levelID;
         copy.SelectionGeneration = Generation;
         if (kind == ConfigKind.Bundled) copy.bundledConfig = true;
-        copy.Source = VideoSource.Parse(copy, sourceDir, kind is ConfigKind.Mapper or ConfigKind.Authoring
+        copy.Source = VideoSource.Parse(copy, layer.SourceDir, kind is ConfigKind.Mapper or ConfigKind.Authoring
             ? LocalBase.Map : LocalBase.Binding);
 
         if (copy.IsOverlayBacked)
         {
             copy.SourceBaselineOffset = copy.userSettings?.originalOffset ?? copy.offset;
             copy.SourceBaselineSpeed = copy.userSettings?.originalPlaybackSpeed ?? copy.PlaybackSpeed;
-            ApplyOverlay(copy);
+            if (ApplyOverlay(copy))
+            {
+                TurnedOff = copy;
+                return null;
+            }
         }
 
         ApplyDifficulty(copy);
         return copy;
     }
 
-    private void ApplyOverlay(VideoConfig copy)
+    private bool ApplyOverlay(VideoConfig copy)
     {
-        var path = Path.Combine(_bindingDir!, OverlayName);
-        if (!File.Exists(path)) return;
+        var path = Path.Combine(_bindingDir!, VideoOverlay.FileName);
+        var status = VideoOverlay.TryRead(path, out var overlay, _log);
+        if (status == VideoOverlay.ReadStatus.Missing) return false;
 
-        try
+        if (overlay != null && !string.IsNullOrEmpty(overlay.sourceIdentity) &&
+            string.Equals(overlay.sourceIdentity, copy.Source.Identity, StringComparison.Ordinal))
         {
-            var overlay = JsonConvert.DeserializeObject<VideoOverlay>(File.ReadAllText(path));
-            if (overlay != null && !string.IsNullOrEmpty(overlay.sourceIdentity) &&
-                string.Equals(overlay.sourceIdentity, copy.Source.Identity, StringComparison.Ordinal))
+            // A switch-only overlay leaves the mapper's current sync settings in effect.
+            if (!overlay.offOnly)
             {
                 copy.offset = overlay.offset;
                 copy.playbackSpeed = overlay.playbackSpeed;
                 (copy.userSettings ??= new UserSettings()).customOffset = overlay.customOffset;
-                return;
             }
-        }
-        catch (Exception e)
-        {
-            _log.Debug(e.ToString());
+            return overlay.videoOff;
         }
 
         _log.Info($"Ignored invalid video overlay: {path}");
+        return false;
+    }
+
+    private const string UnreadableOverlayNote = "Couldn't read this map's video settings. See the log.";
+
+    public bool TurnOffForMap(out string? error)
+    {
+        if (Current is not { IsOverlayBacked: true } video || video.Source.Identity is not { } identity ||
+            _bindingDir == null)
+            return Refuse("Off for this map", "This map has no video that can be turned off.", out error);
+        if (_debounce != null) return Refuse("Off for this map", SelectionChangedNote, out error);
+
+        try
+        {
+            var path = Path.Combine(_bindingDir, VideoOverlay.FileName);
+            if (VideoOverlay.TryRead(path, out var overlay, _log) == VideoOverlay.ReadStatus.Failed)
+                return Refuse("Off for this map", UnreadableOverlayNote, out error);
+
+            if (overlay == null || overlay.offOnly || overlay.sourceIdentity != identity)
+                overlay = new VideoOverlay { sourceIdentity = identity, offOnly = true };
+            overlay.videoOff = true;
+            WriteBinding(VideoOverlay.FileName, Serialize(overlay));
+
+            _log.Info($"Off for this map: {video.LevelId}");
+            Rebuild(SelectionChangeReason.TurnedOff);
+            error = null;
+            return true;
+        }
+        catch (Exception e)
+        {
+            _log.Error(e);
+            return Refuse("Off for this map", e.Message, out error);
+        }
+    }
+
+    public bool TurnOnForMap(out string? error)
+    {
+        if (Current != null || TurnedOff is not { } video || _bindingDir == null)
+            return Refuse("Turn back on", "This map's video isn't turned off.", out error);
+        if (_debounce != null) return Refuse("Turn back on", SelectionChangedNote, out error);
+        if (IsLinkedBindingFolder(_bindingDir))
+            return Refuse("Turn back on", $"Binding folder is a link, not written: {_bindingDir}", out error);
+
+        try
+        {
+            var path = Path.Combine(_bindingDir, VideoOverlay.FileName);
+            if (VideoOverlay.TryRead(path, out var overlay, _log) == VideoOverlay.ReadStatus.Failed)
+                return Refuse("Turn back on", UnreadableOverlayNote, out error);
+            if (overlay == null || overlay.sourceIdentity != video.Source.Identity)
+            {
+                Rebuild(SelectionChangeReason.Rebuilt);
+                return Refuse("Turn back on", SelectionChangedNote, out error);
+            }
+
+            if (overlay.offOnly)
+            {
+                File.Delete(path);
+                _writtenHashes[Path.GetFullPath(path)] = null;
+            }
+            else
+            {
+                overlay.videoOff = false;
+                WriteBinding(VideoOverlay.FileName, Serialize(overlay));
+            }
+
+            // Removing the primary folder's last binding can expose the fallback binding.
+            _bindingDir = LibraryPaths.ChooseBindingDir(_primaryDir!, _fallbackDir!);
+            ArmWatchers();
+            _log.Info($"Turn back on: {video.LevelId}");
+            Rebuild(SelectionChangeReason.TurnedOn);
+            error = null;
+            return true;
+        }
+        catch (Exception e)
+        {
+            _log.Error(e);
+            return Refuse("Turn back on", e.Message, out error);
+        }
+    }
+
+    private bool Refuse(string action, string message, out string? error)
+    {
+        _log.Info($"Refused {action}: {message}");
+        error = message;
+        return false;
     }
 
     public void SetDifficulty(ExtraSongDataArgs args)
@@ -316,6 +361,7 @@ internal sealed partial class VideoSelectionService : IInitializable, IDisposabl
             video.ErrorMessage = null;
         }
 
+        if (TurnedOff is { } off) off.SelectionGeneration = Generation;
         ResolveCurrent();
         Changed?.Invoke(Current, SelectionChangeReason.FormatChanged);
     }
@@ -340,7 +386,7 @@ internal sealed partial class VideoSelectionService : IInitializable, IDisposabl
                     sourceIdentity = identity, offset = video.offset, playbackSpeed = video.PlaybackSpeed,
                     customOffset = video.userSettings?.customOffset == true
                 };
-                WriteBinding(OverlayName, Serialize(overlay));
+                WriteBinding(VideoOverlay.FileName, Serialize(overlay));
                 video.BindingDir = _bindingDir;
             }
             else if (video.Kind == ConfigKind.User)
@@ -366,64 +412,149 @@ internal sealed partial class VideoSelectionService : IInitializable, IDisposabl
         }
     }
 
-    public bool SaveSearchChoice(YTResult result, out string? error)
+    public bool SaveSearchChoice(YTResult result, out string? error) =>
+        SaveChoice(new VideoConfig(result), SelectionChangeReason.SearchSaved, out error);
+
+    public bool SaveLibraryChoice(LibraryAsset asset, out string? error)
     {
-        error = null;
-        if (!_config.TheaterActive || (!_authoring && _bindingDir == null))
+        var chosen = new VideoConfig
         {
-            error = "No map or editor folder is selected.";
-            _log.Info(error);
-            return false;
+            videoID = asset.Source.YouTubeId,
+            videoUrl = asset.Source.Kind == VideoSourceKind.Url ? asset.Source.DownloadUrl : null,
+            title = asset.Title,
+            author = asset.Author,
+            duration = asset.Duration ?? 0,
+            offset = 0,
+            playbackSpeed = 1f
+        };
+        if (VideoSource.Parse(chosen, null, LocalBase.Binding).AssetKey != asset.Key)
+        {
+            _log.Warn($"Library choice source mismatch: {asset.Key}");
+            return Refuse("library choice", "This library folder doesn't match its video. See the log.", out error);
         }
+
+        return SaveChoice(chosen, SelectionChangeReason.LibraryChosen, out error);
+    }
+
+    private bool SaveChoice(VideoConfig chosen, SelectionChangeReason reason, out string? error)
+    {
+        var key = VideoSource.Parse(chosen, null, LocalBase.Binding).AssetKey;
+        if (key != null && Current?.Source.AssetKey == key)
+            return Refuse("video choice", "This map already uses this video.", out error);
+        if (key != null && _registry.IsDeleteReserved(key))
+            return Refuse("video choice", "This video is being deleted.", out error);
+        if (!_config.TheaterActive || (_authoring ? _mapDir == null : _bindingDir == null))
+            return Refuse("video choice", "No map or editor folder is selected.", out error);
 
         try
         {
-            var video = new VideoConfig(result);
             if (_authoring)
             {
-                video.configByMapper = true;
-                WriteTracked(VideoLoader.GetConfigPath(_mapDir!), Serialize(video));
+                chosen.configByMapper = true;
+                if (_editorDir != null)
+                {
+                    WriteTracked(VideoLoader.GetConfigPath(_mapDir!), Serialize(chosen));
+                }
+                else
+                {
+                    string path;
+                    JObject? original;
+                    try
+                    {
+                        path = VideoLoader.GetConfigPath(_mapDir!, strict: true);
+                        original = ReadWipConfig(path);
+                    }
+                    catch (Exception e)
+                    {
+                        _log.Error(e);
+                        return Refuse("video choice", "Couldn't read this WIP map's video config. Fix or delete it first.",
+                            out error);
+                    }
+
+                    WriteTracked(path, Serialize(original == null ? chosen : ReplaceWipVideo(original, chosen)));
+                }
             }
             else
             {
-                var filename = Path.GetFileName(VideoLoader.GetConfigPath(_bindingDir!));
-                WriteBinding(filename, Serialize(video));
+                WriteBinding(dir => VideoLoader.GetConfigPath(dir, strict: true), Serialize(chosen));
             }
         }
         catch (Exception e)
         {
             _log.Error(e);
-            error = e.Message;
-            return false;
+            return Refuse("video choice", "Couldn't save your video choice. See the log.", out error);
         }
 
-        Rebuild(SelectionChangeReason.SearchSaved, false);
+        Rebuild(reason, false);
         if (Current?.Resolution.State == ResolveState.Missing)
         {
             StartJob(Current);
             ResolveCurrent();
         }
 
-        Changed?.Invoke(Current, SelectionChangeReason.SearchSaved);
+        Changed?.Invoke(Current, reason);
         if (!_authoring && CurrentLevel is { } level) VideoLoader.SetIndexed(level.levelID, true);
+        if (reason == SelectionChangeReason.LibraryChosen) _log.Info($"Library choice for {CurrentLevel?.levelID}: {key}");
+        error = null;
         return true;
+    }
+
+    private static JObject? ReadWipConfig(string path)
+    {
+        try
+        {
+            var text = File.ReadAllText(path);
+            return JsonConvert.DeserializeObject<JObject>(text,
+                new JsonSerializerSettings { DateParseHandling = DateParseHandling.None })
+                ?? throw new JsonException("The WIP config is empty.");
+        }
+        catch (FileNotFoundException) { return null; }
+        catch (DirectoryNotFoundException) { return null; }
+    }
+
+    private static JObject ReplaceWipVideo(JObject original, VideoConfig chosen)
+    {
+        // Replace only video and sync settings. Keep authored scene fields and extensions we don't deserialize.
+        Set("videoID", chosen.videoID);
+        Set("videoUrl", chosen.videoUrl);
+        Set("title", chosen.title);
+        Set("author", chosen.author);
+        Set("duration", chosen.duration);
+        Set("offset", 0);
+        Set("playbackSpeed", 1f);
+        Set("configByMapper", true);
+        foreach (var property in new[] { "videoFile", "downloadedFormats", "endVideoAt", "loop", "userSettings" })
+            Set(property, null);
+        return original;
+
+        void Set(string name, object? value)
+        {
+            // Newtonsoft's config reader is case-insensitive, including for old hand-edited properties.
+            foreach (var property in original.Properties().Where(p =>
+                         string.Equals(p.Name, name, StringComparison.OrdinalIgnoreCase)).ToArray())
+                property.Remove();
+            if (value != null) original[name] = JToken.FromObject(value);
+        }
     }
 
     private static string Serialize(object value) => JsonConvert.SerializeObject(value, Formatting.Indented);
 
-    private string WriteBinding(string filename, string text)
+    private string WriteBinding(string filename, string text) =>
+        WriteBinding(dir => Path.Combine(dir, filename), text);
+
+    private string WriteBinding(Func<string, string> pathForFolder, string text)
     {
         var dir = _bindingDir!;
-        var path = Path.Combine(dir, filename);
         try
         {
-            WriteBindingPath(dir, path, text);
-            return path;
+            var primaryPath = pathForFolder(dir);
+            WriteBindingPath(dir, primaryPath, text);
+            return primaryPath;
         }
         catch (PathTooLongException) when (_fallbackDir != null && !SamePath(dir, _fallbackDir))
         {
             dir = _fallbackDir;
-            path = Path.Combine(dir, filename);
+            var path = pathForFolder(dir);
             WriteBindingPath(dir, path, text);
             _bindingDir = dir;
             return path;
@@ -566,12 +697,19 @@ internal sealed partial class VideoSelectionService : IInitializable, IDisposabl
     }
 
     public DeleteVideoTicket? CaptureDeleteVideo() =>
-        Current?.Resolution is { State: ResolveState.Present, Owner: MediaOwner.Library or MediaOwner.TheaterLegacy } resolution
+        Current?.Resolution is { State: ResolveState.Present, Owner: MediaOwner.TheaterLegacy } resolution
             ? new DeleteVideoTicket(Generation, Current.LevelId, resolution)
             : null;
 
     public bool ConfirmDeleteVideo(DeleteVideoTicket ticket, out string? note)
     {
+        if (ticket.Owner != MediaOwner.TheaterLegacy)
+        {
+            _log.Info("Refused Delete Video because the ticket isn't for a legacy per-map file.");
+            note = SelectionChangedNote;
+            return false;
+        }
+
         if (_debounce != null)
         {
             _log.Info("Refused Delete Video because a config change is pending.");
@@ -593,25 +731,6 @@ internal sealed partial class VideoSelectionService : IInitializable, IDisposabl
         note = null;
         BeforeVideoDelete?.Invoke();
         _log.Info($"Delete Video ({ticket.Owner}): {ticket.Path}");
-        if (ticket.Owner == MediaOwner.Library)
-        {
-            // Publishing holds the same key lock. Waiting for that lock is worker-thread work.
-            _ = Task.Run(() =>
-            {
-                var deleted = _library.DeleteMedia(video.Source, ticket.Format, out var error);
-                if (!deleted) _log.Error($"Delete Video failed: {error}");
-                UnityMainThreadTaskScheduler.Factory.StartNew(() =>
-                {
-                    if (_disposed) return;
-                    if (Current?.Source.AssetKey == video.Source.AssetKey && _config.Format == ticket.Format)
-                        Rebuild(SelectionChangeReason.VideoDeleted);
-                    if (!deleted && Current?.LevelId == ticket.LevelId && _config.Format == ticket.Format)
-                        VideoDeleteFailed?.Invoke(DeleteFailedNote);
-                });
-            });
-            return true;
-        }
-
         try
         {
             if (!LibraryPaths.IsTheaterLegacyMedia(ticket.Path))
@@ -638,6 +757,112 @@ internal sealed partial class VideoSelectionService : IInitializable, IDisposabl
 
         Rebuild(SelectionChangeReason.VideoDeleted);
         return note == null;
+    }
+
+    internal ISet<string> GetLibraryProtectedKeys()
+    {
+        var keys = new HashSet<string>(StringComparer.Ordinal);
+        if (Current?.Source.AssetKey is { } sourceKey) keys.Add(sourceKey);
+        if (AssetLibrary.KeyFromMediaPath(Current?.ResolvedPath) is { } pathKey) keys.Add(pathKey);
+        // Any running or queued download is covered by the registry's busy check, even after changing maps.
+        return keys;
+    }
+
+    internal void DeleteLibraryAssets(IReadOnlyList<string> keys, bool requireUnused, ISet<string>? unusedKeys,
+        Action<int, IReadOnlyList<string>> done)
+    {
+        var protectedKeys = requireUnused ? GetLibraryProtectedKeys() : null;
+        var admitted = new List<string>();
+        var failures = new List<string>();
+        foreach (var key in keys)
+        {
+            string? failure = null;
+            if (!_registry.TryReserveDelete(key))
+                failure = "A download for this video is running. Cancel it first.";
+            else if (requireUnused && (unusedKeys?.Contains(key) != true || protectedKeys!.Contains(key)))
+            {
+                failure = "This video is no longer unused.";
+                _registry.ReleaseDelete(key);
+            }
+            else
+                admitted.Add(key);
+
+            if (failure == null) continue;
+            failures.Add(failure);
+            _log.Info($"Library delete {key}: refused. {failure}");
+        }
+
+        if (admitted.Count == 0)
+        {
+            done(0, failures);
+            return;
+        }
+
+        var outcomes = new List<(DeleteOutcome Outcome, string? Error)>();
+        try { BeforeVideoDelete?.Invoke(); }
+        catch (Exception e) { _log.Error(e); }
+
+        try
+        {
+            // A confirmed delete outlives the view. Only the catalog scan uses the view's cancellation token.
+            _ = Task.Run(() =>
+            {
+                try
+                {
+                    foreach (var key in admitted)
+                    {
+                        try
+                        {
+                            var outcome = _library.DeleteAsset(key, out var error);
+                            outcomes.Add((outcome, error));
+                        }
+                        catch (Exception e)
+                        {
+                            _log.Error(e);
+                            outcomes.Add((DeleteOutcome.Refused, e.Message));
+                        }
+                    }
+                }
+                finally
+                {
+                    UnityMainThreadTaskScheduler.Factory.StartNew(Complete);
+                }
+            }, CancellationToken.None);
+        }
+        catch (Exception e)
+        {
+            _log.Error(e);
+            Complete();
+        }
+
+        void Complete()
+        {
+            foreach (var key in admitted) _registry.ReleaseDelete(key);
+            if (_disposed) return;
+
+            var deleted = 0;
+            try
+            {
+                for (var i = 0; i < admitted.Count; i++)
+                {
+                    var (outcome, error) = i < outcomes.Count
+                        ? outcomes[i]
+                        : (DeleteOutcome.Refused, DeleteFailedNote);
+                    _log.Info($"Library delete {admitted[i]}: {outcome.ToString().ToLowerInvariant()}" +
+                              (error == null ? "" : $". {error}"));
+                    if (outcome == DeleteOutcome.Deleted) deleted++;
+                    if (outcome is DeleteOutcome.Partial or DeleteOutcome.Refused)
+                        failures.Add(error ?? DeleteFailedNote);
+                }
+
+                // The player was retired even for a delete unrelated to the current selection.
+                Rebuild(SelectionChangeReason.VideoDeleted);
+            }
+            finally
+            {
+                done(deleted, failures);
+            }
+        }
     }
 
     public void StartDownloadForCurrent()

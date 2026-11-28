@@ -3,6 +3,8 @@ using System.IO;
 using System.Text;
 using BeatSaberTheater.Settings;
 using BeatSaberTheater.Util;
+using BeatSaberTheater.Video;
+using BeatSaberTheater.Video.Config;
 using IPA.Utilities;
 
 namespace BeatSaberTheater.Library;
@@ -26,6 +28,12 @@ internal static class LibraryPaths
 
     public static string FallbackBindingDir(string levelId) =>
         Path.Combine(TheaterOstRoot, "_byid", AtomicFile.Sha256Hex(Encoding.UTF8.GetBytes(levelId)).Substring(0, 32));
+
+    internal static bool HasBinding(string dir) =>
+        File.Exists(VideoLoader.GetConfigPath(dir)) || File.Exists(Path.Combine(dir, VideoOverlay.FileName));
+
+    internal static string ChooseBindingDir(string primary, string fallback) =>
+        HasBinding(primary) || !HasBinding(fallback) ? primary : fallback;
 
     internal static string DirectoryPrefix(string dir) =>
         Path.GetFullPath(dir).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar) + Path.DirectorySeparatorChar;

@@ -5,6 +5,8 @@
         <vertical align='Center' vertical-fit='PreferredSize' child-expand-height='false'>
             <text id='no-video-text' align='Center' text="No video configured"></text>
             <button id='search-button' text='Search' on-click='on-search-action'/>
+            <button id='library-open-button' text='Library' on-click='on-library-action'/>
+            <button id='map-video-on-button' text='Turn back on' on-click='on-map-video-on-action' active='false'/>
             <button id='turn-on-button' text='Turn on Theater' on-click='on-turn-on-action' active='false'/>
             <!-- Always shown, so Display and its white test for Brightness and Brightness Limit work without a video -->
             <button id='no-video-display-settings-button' text='Display Settings' on-click='on-display-settings-action'/>
@@ -14,20 +16,27 @@
         <vertical child-expand-height="false" spacing="0" vertical-fit="PreferredSize" pad-top="-3" align="top">
             <horizontal preferred-width='116' horizontal-fit='PreferredSize' align="Center"
                         child-expand-width='false'>
-                <text id='video-title' font-size='5' align='Center' overflow-mode='Ellipsis' preferred-width='82'
+                <text id='video-title' font-size='5' align='Center' overflow-mode='Ellipsis' preferred-width='68'
                       text='Video Title'></text>
                 <!-- Icon buttons, scaled to half size as one group from its right edge (VideoMenuUI.Initialize).
-                     The 34-unit slot fits two ~28-unit buttons at half size; they overflow leftwards before scaling. -->
-                <horizontal id='title-buttons' preferred-width='34' min-width='34' spacing='0' child-align='MiddleRight'
+                     The 48-unit slot fits three buttons at half size; they overflow leftwards before scaling. -->
+                <horizontal id='title-buttons' preferred-width='48' min-width='48' spacing='0' child-align='MiddleRight'
                             child-control-width='false' child-control-height='false'
                             child-expand-width='false' child-expand-height='false'>
+                    <button-with-icon id='library-button' icon='BeatSaberTheater.Resources.library.png'
+                                      text=' ' horizontal-fit='PreferredSize' vertical-fit='PreferredSize'
+                                      hover-hint='Library' on-click='on-library-action'/>
                     <button-with-icon id='display-settings-button' icon='BeatSaberTheater.Resources.gear.png'
                                       text=' ' horizontal-fit='PreferredSize' vertical-fit='PreferredSize'
                                       hover-hint='Display settings' on-click='on-display-settings-action'/>
                     <button-with-icon id='delete-config-button' icon='BeatSaberTheater.Resources.trash.png'
                                       text=' ' horizontal-fit='PreferredSize' vertical-fit='PreferredSize'
-                                      hover-hint='Remove your video settings for this map. The video file is kept.'
+                                      hover-hint="Remove this video from this map. The video file is kept."
                                       on-click='on-delete-config-action'/>
+                    <button-with-icon id='video-off-button' icon='BeatSaberTheater.Resources.eye-off.png'
+                                      text=' ' horizontal-fit='PreferredSize' vertical-fit='PreferredSize' active='false'
+                                      hover-hint="Don't play this video on this map. Other maps and the file aren't affected."
+                                      on-click='on-video-off-action'/>
                 </horizontal>
             </horizontal>
 
@@ -149,8 +158,8 @@
         <modal id='delete-video-modal' show-event='show-delete-video' hide-event='hide-delete-video'
                click-off-closes='true' move-to-center='true' size-delta-x='80' size-delta-y='34'>
             <vertical pad='3' spacing='2' child-expand-height='false' vertical-fit='PreferredSize' preferred-width='80'>
-                <text font-size='3.5' align='Center' word-wrapping='true'
-                      text='Delete this video file? Every map that uses it will need to download it again.'/>
+                <text id='delete-video-text' font-size='3.5' align='Center' word-wrapping='true'
+                      text="Delete this map's video file?"/>
                 <horizontal spacing='2'>
                     <button text='Delete' on-click='on-delete-video-confirm'/>
                     <button text='Cancel' on-click='on-delete-video-cancel'/>
@@ -184,6 +193,43 @@
             <button id='download-button' text='Download' on-click='on-download-action'/>
             <button id='refine-button' text='Refine Search' on-click='on-refine-action'/>
         </horizontal>
+    </bg>
+
+    <bg id='video-library' active='false'>
+        <vertical child-expand-height='false' vertical-fit='PreferredSize' spacing='1' pad-top='-3' align='Top'>
+            <horizontal preferred-width='108' spacing='2' child-expand-width='false' child-align='MiddleCenter'>
+                <text id='library-header' font-size='3.8' align='Center'/>
+                <button id='library-filter-all' text='All' on-click='on-library-filter-all'/>
+                <button id='library-filter-unused' text='Unused' on-click='on-library-filter-unused'/>
+            </horizontal>
+            <horizontal pad-left='8' pad-right='8'>
+                <list id='library-list' list-width='100' visible-cells='4' select-cell='on-library-select-cell'
+                      show-scrollbar='true'/>
+            </horizontal>
+            <vertical preferred-width='104' preferred-height='8' child-expand-height='false'>
+                <text id='library-used-by' font-size='2.8' word-wrapping='true' align='Center'/>
+            </vertical>
+            <horizontal preferred-width='112' spacing='1' child-expand-width='false' child-align='MiddleCenter'>
+                <button text='Go Back' font-size='3' pref-width='16' on-click='on-library-back'/>
+                <button id='library-search-button' text='Search' font-size='3' pref-width='15' on-click='on-library-search'/>
+                <button id='library-use-button' text='Use for this map' font-size='3' pref-width='26' on-click='on-library-use'/>
+                <button id='library-delete-button' text='Delete video' font-size='3' pref-width='52' on-click='on-library-delete'/>
+            </horizontal>
+            <vertical preferred-width='104' child-expand-height='false'>
+                <text id='library-footer' font-size='2.6' word-wrapping='true' align='Center'/>
+            </vertical>
+        </vertical>
+        <text id='library-loading' active='false' font-size='3' text='Checking maps...' align='Center' anchor-pos-y='5'/>
+        <modal id='library-delete-modal' show-event='show-library-delete' hide-event='hide-library-delete'
+               click-off-closes='true' move-to-center='true' size-delta-x='86' size-delta-y='42'>
+            <vertical pad='3' spacing='2' child-expand-height='false' vertical-fit='PreferredSize' preferred-width='86'>
+                <text id='library-delete-text' word-wrapping='true' font-size='3.2' align='Center'/>
+                <horizontal spacing='2'>
+                    <button text='Delete' on-click='on-library-delete-confirm'/>
+                    <button text='Cancel' on-click='on-library-delete-cancel'/>
+                </horizontal>
+            </vertical>
+        </modal>
     </bg>
 
     <!-- Ranges must match Settings/DisplaySettings.cs. -->

@@ -34,6 +34,10 @@
         <EmbeddedResource Include="Resources\trash.png"/>
         <None Remove="Resources\gear.png"/>
         <EmbeddedResource Include="Resources\gear.png"/>
+        <None Remove="Resources\eye-off.png"/>
+        <EmbeddedResource Include="Resources\eye-off.png"/>
+        <None Remove="Resources\library.png"/>
+        <EmbeddedResource Include="Resources\library.png"/>
         <None Remove="Resources\configs.json"/>
         <EmbeddedResource Include="Resources\configs.json"/>
         <None Remove="VideoMenu\Views\level-detail.bsml"/>

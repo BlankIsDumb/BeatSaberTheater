@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Concurrent;
 using System.IO;
+using System.Linq;
 using System.Threading.Tasks;
 using BeatSaberTheater.Services;
 using BeatSaberTheater.Settings;
@@ -32,6 +33,7 @@ internal sealed class DownloadRegistry : YoutubeDLServiceBase, IDisposable
     private readonly AssetLibrary _library;
     private readonly ConcurrentDictionary<(string, Format), DownloadJob> _jobs = new();
     private readonly ConcurrentDictionary<(string, Format), string> _errors = new();
+    private readonly ConcurrentDictionary<string, byte> _deleting = new(StringComparer.Ordinal);
     private Task _startupCleanup = Task.CompletedTask;
     private volatile bool _disposed;
 
@@ -88,6 +90,14 @@ internal sealed class DownloadRegistry : YoutubeDLServiceBase, IDisposable
     public string? GetLastError(string key, Format format) =>
         _errors.TryGetValue((key, format), out var error) ? error : null;
 
+    // Start and delete admission both run on the main thread. The worker can only remove completed jobs.
+    internal bool IsKeyBusy(string key) =>
+        IsDeleteReserved(key) || _jobs.Any(entry => entry.Key.Item1 == key);
+
+    internal bool TryReserveDelete(string key) => !IsKeyBusy(key) && _deleting.TryAdd(key, 0);
+    internal void ReleaseDelete(string key) => _deleting.TryRemove(key, out _);
+    internal bool IsDeleteReserved(string key) => _deleting.ContainsKey(key);
+
     public void Start(VideoSource source, Format format, VideoQuality.Mode quality, AssetMetadata meta)
     {
         if (_disposed || !source.IsDownloadable || source.AssetKey is not { } key)
@@ -97,7 +107,8 @@ internal sealed class DownloadRegistry : YoutubeDLServiceBase, IDisposable
         }
 
         var id = (key, format);
-        var refusal = !LibrariesAvailable() ? "required tools are missing"
+        var refusal = IsDeleteReserved(key) ? "the video is being deleted"
+            : !LibrariesAvailable() ? "required tools are missing"
             : _jobs.ContainsKey(id) ? "a job is already running"
             : _library.TryGetPresent(source, format, out _) ? "the format is already present"
             : null;

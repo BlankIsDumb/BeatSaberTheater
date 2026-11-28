@@ -23,6 +23,7 @@ using BeatSaberTheater.Video;
 using BeatSaberTheater.Video.Config;
 using BeatSaberTheater.Video.Selection;
 using HMUI;
+using IPA.Utilities.Async;
 using JetBrains.Annotations;
 using SongCore.Data;
 using TMPro;
@@ -34,7 +35,7 @@ using Object = UnityEngine.Object;
 
 namespace BeatSaberTheater.VideoMenu;
 
-public class VideoMenuUI : IInitializable, IDisposable
+public partial class VideoMenuUI : IInitializable, IDisposable
 {
     // The blue the menu already uses for the offset being tried in the Auto sync popup (#00BEFF)
     private static readonly Color OwnVideoBlue = new(0f, 190f / 255f, 1f);
@@ -68,6 +69,11 @@ public class VideoMenuUI : IInitializable, IDisposable
     [UIComponent("preview-button")] private readonly TextMeshProUGUI _previewButtonText = null!;
     [UIComponent("preview-button")] private readonly Button _previewButton = null!;
     [UIComponent("search-button")] private readonly Button _searchButton = null!;
+    [UIComponent("library-open-button")] private readonly Button _libraryOpenButton = null!;
+    [UIComponent("library-button")] private readonly Button _libraryButton = null!;
+    [UIComponent("video-off-button")] private readonly Button _videoOffButton = null!;
+    [UIComponent("map-video-on-button")] private readonly Button _mapVideoOnButton = null!;
+    [UIComponent("delete-video-text")] private readonly TextMeshProUGUI _deleteVideoText = null!;
     [UIComponent("delete-config-button")] private readonly Button _deleteButton = null!;
     [UIComponent("delete-video-button")] private readonly Button _deleteVideoButton = null!;
     [UIComponent("delete-video-button")] private readonly TextMeshProUGUI _deleteVideoButtonText = null!;
@@ -199,6 +205,8 @@ public class VideoMenuUI : IInitializable, IDisposable
     private readonly List<YTResult> _rowResults = [];
     private int _searchGeneration;
     private bool _searchSaveFailed;
+    private bool _searchOpen;
+    private BeatmapLevel? _entitledSearchLevel;
     private DeleteVideoTicket? _deleteTicket;
     private HoverHint? _deleteVideoHint;
     private HoverHint? _deleteConfigHint;
@@ -207,7 +215,8 @@ public class VideoMenuUI : IInitializable, IDisposable
 
     internal VideoMenuUI(TheaterCoroutineStarter coroutineStarter, DisplaySettings displaySettings,
         DownloadRegistry registry, VideoSelectionService selectionService, GameplaySetup gameplaySetup, LoggingService loggingService,
-        PlaybackManager playbackManager, PluginConfig config, SearchService searchService, VideoLoader videoLoader)
+        PlaybackManager playbackManager, PluginConfig config, SearchService searchService, VideoLoader videoLoader,
+        AssetLibrary library, LibraryCatalog catalog)
     {
         _config = config;
         _coroutineStarter = coroutineStarter;
@@ -219,6 +228,8 @@ public class VideoMenuUI : IInitializable, IDisposable
         _playbackManager = playbackManager;
         _searchService = searchService;
         _videoLoader = videoLoader;
+        _library = library;
+        _catalog = catalog;
     }
 
     public void Initialize()
@@ -244,17 +255,17 @@ public class VideoMenuUI : IInitializable, IDisposable
         _levelDetailMenu.Initialize();
         _levelDetailMenu.ButtonPressedAction += OnDeleteVideoAction;
         CreateStatusListener();
-        // Shrink the gear and trash buttons together, anchored at the right edge, so they sit side by side in the
-        // corner. Scaling each button on its own left half-empty slots between them.
+        // Shrink the three title buttons as a group anchored at the right edge.
+        // Scaling each button separately leaves half-empty slots between them.
         var titleButtons = (RectTransform)_titleButtons.transform;
         titleButtons.pivot = new Vector2(1f, 0.5f);
         titleButtons.localScale = new Vector3(0.5f, 0.5f, 1f);
-        // Pin the title to its 82-unit slot. BSML's text tag ignores preferred-width, so the title took the width of
-        // the video name and pushed the gear and trash buttons around.
+        // BSML's text tag ignores preferred-width without a LayoutElement. Pin the title to 68 units so long
+        // names can't push the 48-unit button group out of the row.
         var titleLayout = _videoTitleText.GetComponent<LayoutElement>();
         if (titleLayout == null) titleLayout = _videoTitleText.gameObject.AddComponent<LayoutElement>();
-        titleLayout.minWidth = 82f;
-        titleLayout.preferredWidth = 82f;
+        titleLayout.minWidth = 68f;
+        titleLayout.preferredWidth = 68f;
         titleLayout.flexibleWidth = 0f;
 
         _searchKeyboard.ClearOnOpen = false;
@@ -285,7 +296,6 @@ public class VideoMenuUI : IInitializable, IDisposable
         _selectionService.Changed += OnSelectionChanged;
         _playbackManager.PlaybackError += SetupLevelDetailView;
         _selectionService.BeforeVideoDelete += RetireForVideoDelete;
-        _selectionService.VideoDeleteFailed += ShowStatusError;
         _displaySettings.TheaterEnabledChanged += OnTheaterEnabledChanged;
 
         if (!_registry.LibrariesAvailable())
@@ -295,13 +305,13 @@ public class VideoMenuUI : IInitializable, IDisposable
 
     public void Dispose()
     {
+        CloseLibrary();
         CancelAutoSync();
         _gameplaySetup.RemoveTab("Theater");
         _displaySettings.TheaterEnabledChanged -= OnTheaterEnabledChanged;
         _selectionService.Changed -= OnSelectionChanged;
         _playbackManager.PlaybackError -= SetupLevelDetailView;
         _selectionService.BeforeVideoDelete -= RetireForVideoDelete;
-        _selectionService.VideoDeleteFailed -= ShowStatusError;
         Events.LevelSelected -= OnLevelSelected;
         Events.DifficultySelected -= OnDifficultySelected;
         _searchService.SearchProgress -= SearchProgress;
@@ -332,12 +342,12 @@ public class VideoMenuUI : IInitializable, IDisposable
         _videoDetailsViewRect.gameObject.SetActive(false);
         SetButtonState(false);
         _turnOnButton.gameObject.SetActive(false);
+        _mapVideoOnButton.gameObject.SetActive(false);
 
         // Checked before the libraries so there's always a way to turn Theater back on from here
         if (!_config.TheaterEnabled)
         {
             _noVideoText.text = "Theater is turned off.";
-            _searchButton.gameObject.SetActive(false);
             _turnOnButton.gameObject.SetActive(true);
             return;
         }
@@ -346,14 +356,12 @@ public class VideoMenuUI : IInitializable, IDisposable
         {
             _noVideoText.text =
                 "Libraries not found. Please reinstall Theater.\r\nMake sure you unzip the files from the Libs folder into 'Beat Saber\\Libs'.";
-            _searchButton.gameObject.SetActive(false);
             return;
         }
 
         if (!_config.TheaterActive)
         {
             _noVideoText.text = "Theater is disabled in the mod list.";
-            _searchButton.gameObject.SetActive(false);
             return;
         }
 
@@ -363,7 +371,39 @@ public class VideoMenuUI : IInitializable, IDisposable
             return;
         }
 
-        _noVideoText.text = "No video configured";
+        if (_selectionService.TurnedOff is { } off && _selectionService.IsTurnedOff)
+        {
+            var title = TheaterFileHelpers.FilterEmoji(off.title ?? "Untitled Video");
+            _noVideoText.text = "Video off for this map\r\n<size=80%>" + title + "</size>";
+            _mapVideoOnButton.gameObject.SetActive(true);
+        }
+        else
+        {
+            _noVideoText.text = "No video configured";
+        }
+    }
+
+    private bool SearchGate => _config.TheaterActive && _currentLevel != null &&
+        !VideoLoader.IsDlcSong(_currentLevel) && _registry.LibrariesAvailable();
+
+    private bool EnvironmentOnly => _currentVideo is { Source.Kind: VideoSourceKind.None,
+        forceEnvironmentModifications: true };
+
+    private bool SearchOrLibraryAllowed => !EnvironmentOnly && (SearchGate ||
+        (_currentLevel != null && _entitledSearchLevel == _currentLevel &&
+         _config.TheaterActive && _registry.LibrariesAvailable()));
+
+    private void SetSearchAndLibraryButtons(bool gate)
+    {
+        Set(_searchButton);
+        Set(_libraryOpenButton);
+        Set(_libraryButton);
+
+        void Set(Button button)
+        {
+            button.gameObject.SetActive(gate);
+            button.interactable = gate;
+        }
     }
 
     public void SetButtonState(bool state)
@@ -374,15 +414,17 @@ public class VideoMenuUI : IInitializable, IDisposable
         if (_deleteConfigHint != null)
             _deleteConfigHint.text = _currentVideo?.Kind == ConfigKind.Authoring
                 ? "Delete this WIP map's video config file. The video file is kept."
-                : "Remove your video settings for this map. The video file is kept.";
-        _searchButton.gameObject.SetActive(_currentLevel != null &&
-                                           !VideoLoader.IsDlcSong(_currentLevel) &&
-                                           _registry.LibrariesAvailable());
+                : "Remove this video from this map. The video file is kept.";
+        var canTurnOff = _currentVideo is { IsOverlayBacked: true, Source.Identity: not null };
+        _videoOffButton.gameObject.SetActive(canTurnOff);
+        _videoOffButton.interactable = state && canTurnOff;
+        SetSearchAndLibraryButtons(SearchOrLibraryAllowed);
         _previewButtonText.text = _playbackManager.IsPreviewPlaying ? "Stop preview" : "Preview";
         UpdateAutoSyncButton();
         UpdateMediaButtons(state);
 
-        if (_currentLevel != null && VideoLoader.IsDlcSong(_currentLevel) && _registry.LibrariesAvailable())
+        if (!EnvironmentOnly && _config.TheaterActive && _currentLevel != null &&
+            VideoLoader.IsDlcSong(_currentLevel) && _registry.LibrariesAvailable())
             CheckEntitlementAndEnableSearch(_currentLevel).LogErrors(_loggingService, "Entitlement check");
     }
 
@@ -391,11 +433,12 @@ public class VideoMenuUI : IInitializable, IDisposable
         var resolution = _currentVideo?.Resolution;
         var state = resolution?.State ?? ResolveState.None;
         var playableFile = state == ResolveState.Present;
-        var managed = playableFile && resolution?.Owner is MediaOwner.Library or MediaOwner.TheaterLegacy;
+        var managed = playableFile && resolution?.Owner == MediaOwner.TheaterLegacy;
         var downloading = state == ResolveState.Downloading;
         var canDownload = state == ResolveState.Missing && _registry.LibrariesAvailable();
 
         _previewButton.interactable = enabled && playableFile;
+        _deleteVideoButton.gameObject.SetActive(!playableFile || resolution?.Owner != MediaOwner.Library);
         _deleteVideoButton.interactable = enabled && (managed || canDownload ||
             (downloading && _currentVideo?.DownloadState != DownloadState.Cancelled));
         var label = playableFile ? "Delete Video" : downloading ? "Cancel" : "Download";
@@ -408,7 +451,7 @@ public class VideoMenuUI : IInitializable, IDisposable
         {
             _deleteVideoHint.text = state switch
             {
-                ResolveState.Present => managed ? "Delete this video file" : "Not managed by Theater yet",
+                ResolveState.Present => managed ? "Delete this map's video file" : "Not managed by Theater yet",
                 ResolveState.Downloading => "Cancel the download",
                 ResolveState.Missing => "Download the video",
                 _ => resolution?.Message ?? ""
@@ -418,9 +461,17 @@ public class VideoMenuUI : IInitializable, IDisposable
 
     private async Task CheckEntitlementAndEnableSearch(BeatmapLevel level)
     {
+        var generation = _selectionService.Generation;
         var entitlement = await VideoLoader.GetEntitlementForLevel(level);
-        if (entitlement == EntitlementStatus.Owned && _currentLevel == level && _config.TheaterActive)
-            _searchButton.gameObject.SetActive(true);
+        await UnityMainThreadTaskScheduler.Factory.StartNew(() =>
+        {
+            if (entitlement != EntitlementStatus.Owned || _currentLevel != level ||
+                _selectionService.Generation != generation || !_config.TheaterActive ||
+                !_registry.LibrariesAvailable() || EnvironmentOnly || _searchButton == null) return;
+
+            _entitledSearchLevel = level;
+            SetSearchAndLibraryButtons(true);
+        });
     }
 
     public void SetupVideoDetails()
@@ -434,7 +485,10 @@ public class VideoMenuUI : IInitializable, IDisposable
         // The Display view stays up until its Back button is pressed; it re-runs this when it closes
         if (_displaySettingsOpen) return;
 
+        _searchOpen = false;
         _videoSearchResultsViewRect.gameObject.SetActive(false);
+        if (_libraryOpen) CloseLibrary();
+        else _libraryView.gameObject.SetActive(false);
         _levelDetailMenu?.SetActive(false);
 
         if (_currentVideo == null || !_config.TheaterActive || !_registry.LibrariesAvailable())
@@ -461,8 +515,7 @@ public class VideoMenuUI : IInitializable, IDisposable
 
             _noVideoText.text =
                 "This map uses Theater to modify the environment\r\nwithout displaying a video.\r\n\r\nNo configuration options available.";
-            _searchButton.interactable = false;
-            _searchButton.gameObject.SetActive(false);
+            SetSearchAndLibraryButtons(false);
 
             return;
         }
@@ -740,15 +793,32 @@ public class VideoMenuUI : IInitializable, IDisposable
         CancelAutoSync();
         if (_deleteTicket != null) CloseDeleteVideoModal();
         if (_trashWipGeneration != null) CloseTrashWipModal();
+        if (_libraryDeleteKeys != null) CloseLibraryDeleteModal();
         if (reason == SelectionChangeReason.Selected)
         {
             _extraSongData = null;
             _difficultyData = null;
+            if (_libraryOpen) CloseLibrary();
+            _searchOpen = false;
+            _entitledSearchLevel = null;
             _currentLevel = _selectionService.CurrentLevel;
             _searchGeneration++;
             _searchService.StopSearch();
             _searchText = _currentLevel == null ? "" : _currentLevel.songName +
                 (!string.IsNullOrEmpty(_currentLevel.songAuthorName) ? " " + _currentLevel.songAuthorName : "");
+        }
+        else if (_libraryOpen || _searchOpen)
+        {
+            _currentVideo = config;
+            _levelDetailMenu?.SetActive(false);
+            if (config != null) SetupLevelDetailView(config, showReady: reason == SelectionChangeReason.JobEnded);
+            _levelDetailMenu?.RefreshContent();
+            if (_libraryOpen && !_libraryDeleting)
+            {
+                _libraryStale = true;
+                LoadLibrary();
+            }
+            return;
         }
 
         _currentVideo = config;
@@ -769,6 +839,9 @@ public class VideoMenuUI : IInitializable, IDisposable
     {
         CancelAutoSync();
         _videoMenuActive = false;
+        CloseLibrary();
+        _searchOpen = false;
+        if (_videoSearchResultsViewRect != null) _videoSearchResultsViewRect.gameObject.SetActive(false);
         CloseDisplaySettings(false);
         if (_deleteTicket != null) CloseDeleteVideoModal();
         if (_trashWipGeneration != null) CloseTrashWipModal();
@@ -864,6 +937,19 @@ public class VideoMenuUI : IInitializable, IDisposable
             _loggingService.Warn(e);
         }
 
+        try
+        {
+            var source = VideoSource.Parse(new VideoConfig(result), null, LocalBase.Binding);
+            if (_library.TryGetPresent(source, _config.Format, out _, out var otherFormat))
+                description += "   |   In library";
+            else if (otherFormat)
+                description += "   |   In library (other format)";
+        }
+        catch (Exception e)
+        {
+            _loggingService.Debug(e);
+        }
+
         var item = new CustomListTableData.CustomCellInfo(title, description);
         using var request = UnityWebRequestTexture.GetTexture($"https://i.ytimg.com/vi/{result.ID}/mqdefault.jpg");
         yield return request.SendWebRequest();
@@ -914,9 +1000,14 @@ public class VideoMenuUI : IInitializable, IDisposable
             case ResolveState.Missing when _registry.LibrariesAvailable():
                 _selectionService.StartDownloadForCurrent();
                 break;
-            case ResolveState.Present when video.Resolution.Owner != MediaOwner.PlaybackOnly:
+            case ResolveState.Present when video.Resolution.Owner == MediaOwner.TheaterLegacy:
                 _deleteTicket = _selectionService.CaptureDeleteVideo();
-                if (_deleteTicket != null) _bsmlParserParams.EmitEvent("show-delete-video");
+                if (_deleteTicket != null)
+                {
+                    _deleteVideoText.text = "Delete this map's video file?" +
+                        (video.Source.IsDownloadable ? " You can download it again later." : "");
+                    _bsmlParserParams.EmitEvent("show-delete-video");
+                }
                 break;
         }
     }
@@ -949,6 +1040,27 @@ public class VideoMenuUI : IInitializable, IDisposable
         CancelAutoSync();
         _playbackManager.StopPreview(true);
         _playbackManager.StopAndUnloadVideo();
+    }
+
+    [UIAction("on-video-off-action")]
+    [UsedImplicitly]
+    private void OnVideoOffAction()
+    {
+        CancelAutoSync();
+        _playbackManager.StopPreview(true);
+        if (!_selectionService.TurnOffForMap(out _))
+            ShowStatusError("Couldn't turn the video off for this map. See the log.");
+    }
+
+    [UIAction("on-map-video-on-action")]
+    [UsedImplicitly]
+    private void OnMapVideoOnAction()
+    {
+        if (!_selectionService.TurnOnForMap(out _))
+        {
+            const string failure = "\r\nCouldn't turn the video back on. See the log.";
+            if (!_noVideoText.text.EndsWith(failure, StringComparison.Ordinal)) _noVideoText.text += failure;
+        }
     }
 
     [UIAction("on-delete-config-action")]
@@ -1008,6 +1120,7 @@ public class VideoMenuUI : IInitializable, IDisposable
     [UsedImplicitly]
     private void OnBackAction()
     {
+        _searchOpen = false;
         _searchGeneration++;
         _searchService.StopSearch();
         _videoDetailsViewRect.gameObject.SetActive(true);
@@ -1019,6 +1132,7 @@ public class VideoMenuUI : IInitializable, IDisposable
     [UsedImplicitly]
     private void OnQueryAction(string query)
     {
+        _searchOpen = true;
         _searchGeneration++;
         _noVideoViewRect.gameObject.SetActive(false);
         _videoDetailsViewRect.gameObject.SetActive(false);
@@ -1122,18 +1236,32 @@ public class VideoMenuUI : IInitializable, IDisposable
             return;
         }
 
-        if (!_selectionService.SaveSearchChoice(_rowResults[_selectedCell], out _))
+        if (!SearchOrLibraryAllowed)
         {
-            _searchSaveFailed = true;
-            if (_searchLoadingCoroutine != null) _coroutineStarter.StopCoroutine(_searchLoadingCoroutine);
-            _searchResultsLoadingText.gameObject.SetActive(true);
-            _searchResultsLoadingText.SetText("Couldn't save your video choice. See the log.");
+            _loggingService.Info("Refused video choice because Search isn't available for this map.");
+            ShowSearchSaveFailure(null);
+            return;
+        }
+
+        if (!_selectionService.SaveSearchChoice(_rowResults[_selectedCell], out var error))
+        {
+            ShowSearchSaveFailure(error);
             return;
         }
 
         _searchService.StopSearch();
         _searchGeneration++;
+        _searchOpen = false;
         _videoSearchResultsViewRect.gameObject.SetActive(false);
+        SetupVideoDetails();
+    }
+
+    private void ShowSearchSaveFailure(string? error)
+    {
+        _searchSaveFailed = true;
+        if (_searchLoadingCoroutine != null) _coroutineStarter.StopCoroutine(_searchLoadingCoroutine);
+        _searchResultsLoadingText.gameObject.SetActive(true);
+        _searchResultsLoadingText.SetText(error ?? "Couldn't save your video choice. See the log.");
     }
 
     [UIAction("on-preview-action")]
@@ -1556,6 +1684,7 @@ public class VideoMenuUI : IInitializable, IDisposable
     {
         // The video keeps playing behind this view, so slider changes can be judged live
         _displaySettingsOpen = true;
+        _searchOpen = false;
         _bsmlParserParams.EmitEvent("hide-keyboard");
         _noVideoViewRect.gameObject.SetActive(false);
         _videoDetailsViewRect.gameObject.SetActive(false);

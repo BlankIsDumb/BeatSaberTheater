@@ -4,6 +4,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.Text;
 using BeatSaberTheater.Library;
+using BeatSaberTheater.Video.Config;
 using IPA.Utilities.Async;
 using UnityEngine;
 
@@ -43,7 +44,7 @@ internal sealed partial class VideoSelectionService
             {
                 var filename = Path.GetFileName(args.FullPath);
                 if (!SamePath(filename, VideoLoader.LEGACY_CONFIG_FILENAME) &&
-                    !SamePath(filename, VideoLoader.CONFIG_FILENAME) && !SamePath(filename, OverlayName)) return;
+                    !SamePath(filename, VideoLoader.CONFIG_FILENAME) && !SamePath(filename, VideoOverlay.FileName)) return;
                 UnityMainThreadTaskScheduler.Factory.StartNew(() =>
                 {
                     if (!ReferenceEquals(sender, binding ? _bindingWatcher : _mapWatcher)) return;
