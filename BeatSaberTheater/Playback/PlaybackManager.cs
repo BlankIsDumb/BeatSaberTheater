@@ -28,7 +28,7 @@ using Scene = BeatSaberTheater.Util.Scene;
 
 namespace BeatSaberTheater.Playback;
 
-public class PlaybackManager : MonoBehaviour
+public class PlaybackManager : MonoBehaviour, IDisposable
 {
     public bool IsPreviewPlaying { get; private set; }
     internal event Action<VideoConfig>? PlaybackError;
@@ -200,6 +200,15 @@ public class PlaybackManager : MonoBehaviour
         _displaySettings.Changed += OnDisplaySettingsChanged;
         _displaySettings.TheaterEnabledChanged += OnTheaterEnabledChanged;
         SongStartWaitPatch.ReadyToStart = IsReadyForSongStart;
+    }
+
+    // Zenject disposes the App container when the game restarts its menu (a settings apply). This GameObject lives in
+    // DontDestroyOnLoad (EnvironmentManipulator), so without this it outlives its container, keeps its BSEvents
+    // handlers, and runs next to the new manager. Destroying it runs OnDestroy, which unhooks everything and shuts down
+    // its player; the player, light manager and screens are on this GameObject and go with it.
+    public void Dispose()
+    {
+        if (this != null) Destroy(gameObject);
     }
 
     private void OnDestroy()

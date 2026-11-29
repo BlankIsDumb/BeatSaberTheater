@@ -1,4 +1,5 @@
-﻿using BeatSaberTheater.Environment;
+﻿using System;
+using BeatSaberTheater.Environment;
 using BeatSaberTheater.Environment.Factories;
 using BeatSaberTheater.Environment.Interfaces;
 using BeatSaberTheater.Library;
@@ -41,7 +42,9 @@ internal class VideoPlaybackInstaller : Installer
 
         Container.BindInterfacesAndSelfTo<PlaybackManagerPatchEventMapper>().AsSingle();
 
-        Container.Bind<PlaybackManager>().FromNewComponentOnNewGameObject().AsSingle();
+        // Also bound as IDisposable so a menu restart destroys this container's manager (see PlaybackManager.Dispose).
+        Container.Bind(typeof(PlaybackManager), typeof(IDisposable)).To<PlaybackManager>()
+            .FromNewComponentOnNewGameObject().AsSingle();
         Container.BindInterfacesAndSelfTo<EnvironmentManipulator>().AsSingle();
     }
 }

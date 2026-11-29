@@ -445,6 +445,9 @@ internal sealed partial class VideoSelectionService : IInitializable, IDisposabl
             return Refuse("video choice", "This video is being deleted.", out error);
         if (!_config.TheaterActive || (_authoring ? _mapDir == null : _bindingDir == null))
             return Refuse("video choice", "No map or editor folder is selected.", out error);
+        if (!_authoring && key != null && (Current is { Kind: ConfigKind.User } || IsTurnedOff) &&
+            OwnLayerSource() is { AssetKey: { } ownKey, Identity: { } ownIdentity } && ownKey == key)
+            return ReturnToOwnVideo(ownIdentity, reason, out error);
 
         try
         {
@@ -497,6 +500,73 @@ internal sealed partial class VideoSelectionService : IInitializable, IDisposabl
         if (reason == SelectionChangeReason.LibraryChosen) _log.Info($"Library choice for {CurrentLevel?.levelID}: {key}");
         error = null;
         return true;
+    }
+
+    // The map's own video as Trash would reveal it: mapper, then playlist, then bundled.
+    private VideoSource? OwnLayerSource()
+    {
+        var own = LayerReader.Read(_loader, false, _mapDir, _bindingDir, CurrentLevel, _playlistWrapper, quiet: true,
+            skipUserLayer: true);
+        if (own.Config is not { } config) return null;
+        return VideoSource.Parse(config, own.SourceDir, own.Kind == ConfigKind.Mapper ? LocalBase.Map : LocalBase.Binding);
+    }
+
+    // Choosing the map's own video goes back to it instead of saving a new choice at 0 ms, so the overlay's sync
+    // override (or the source's own sync) keeps applying, along with later mapper sync updates. Equivalent to Trash
+    // plus Turn back on.
+    private bool ReturnToOwnVideo(string identity, SelectionChangeReason reason, out string? error)
+    {
+        const string failedNote = "Couldn't save your video choice. See the log.";
+        if (_debounce != null) return Refuse("video choice", SelectionChangedNote, out error);
+        if (IsLinkedBindingFolder(_bindingDir!))
+            return Refuse("video choice", $"Binding folder is a link, not written: {_bindingDir}", out error);
+
+        var failures = new List<string>();
+        try
+        {
+            var path = Path.Combine(_bindingDir!, VideoOverlay.FileName);
+            if (VideoOverlay.TryRead(path, out var overlay, _log) == VideoOverlay.ReadStatus.Failed)
+                return Refuse("video choice", UnreadableOverlayNote, out error);
+
+            // Clear the off switch first: the overlay keeps its folder from being removed with the user config.
+            if (overlay is { videoOff: true } && overlay.sourceIdentity == identity)
+            {
+                if (overlay.offOnly)
+                {
+                    File.Delete(path);
+                    _writtenHashes[Path.GetFullPath(path)] = null;
+                }
+                else
+                {
+                    overlay.videoOff = false;
+                    WriteBinding(VideoOverlay.FileName, Serialize(overlay));
+                }
+            }
+
+            if (Current is { Kind: ConfigKind.User } user) DeleteUserConfigs(user, failures);
+        }
+        catch (Exception e)
+        {
+            _log.Error(e);
+            return Refuse("video choice", failedNote, out error);
+        }
+
+        // Removing the primary folder's last binding can expose the fallback binding.
+        _bindingDir = LibraryPaths.ChooseBindingDir(_primaryDir!, _fallbackDir!);
+        ArmWatchers();
+        if (CurrentLevel is { } level) VideoLoader.SetIndexed(level.levelID, true);
+        _log.Info($"Video choice for {CurrentLevel?.levelID} is the map's own video ({identity}); returning to it " +
+                  $"({failures.Count} failures)");
+        Rebuild(reason, false);
+        if (Current?.Resolution.State == ResolveState.Missing)
+        {
+            StartJob(Current);
+            ResolveCurrent();
+        }
+
+        Changed?.Invoke(Current, reason);
+        error = failures.Count == 0 ? null : failedNote;
+        return failures.Count == 0;
     }
 
     private static JObject? ReadWipConfig(string path)
@@ -603,8 +673,23 @@ internal sealed partial class VideoSelectionService : IInitializable, IDisposabl
             return false;
         }
 
-        var folders = new[] { _primaryDir!, _fallbackDir! };
         var failures = new List<string>();
+        DeleteUserConfigs(video, failures);
+
+        VideoLoader.SetIndexed(level.levelID,
+            new[] { _primaryDir!, _fallbackDir! }.Any(dir => File.Exists(VideoLoader.GetConfigPath(dir))));
+        _log.Info($"Trash for {level.levelID} ({failures.Count} failures)");
+        Rebuild(SelectionChangeReason.Trashed);
+        if (failures.Count == 0) return true;
+        error = string.Join(System.Environment.NewLine, failures);
+        return false;
+    }
+
+    // Removes this map's own choice (both binding folders, both config names) and any binding folder left empty.
+    // Overlays and media are never touched.
+    private void DeleteUserConfigs(VideoConfig video, List<string> failures)
+    {
+        var folders = new[] { _primaryDir!, _fallbackDir! };
         var unlinkedFolders = new List<string>();
         foreach (var dir in folders)
         {
@@ -652,13 +737,6 @@ internal sealed partial class VideoSelectionService : IInitializable, IDisposabl
                 _log.Warn($"Trash could not remove the empty binding folder {dir}: {e}");
             }
         }
-
-        VideoLoader.SetIndexed(level.levelID, folders.Any(dir => File.Exists(VideoLoader.GetConfigPath(dir))));
-        _log.Info($"Trash for {level.levelID} ({failures.Count} failures)");
-        Rebuild(SelectionChangeReason.Trashed);
-        if (failures.Count == 0) return true;
-        error = string.Join(System.Environment.NewLine, failures);
-        return false;
     }
 
     // Trash on a WIP (or editor) map: deletes the map folder's own video config, both names so a shadowed one can't

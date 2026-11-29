@@ -18,8 +18,9 @@ internal sealed class LayerResult
 
 internal static class LayerReader
 {
+    // skipUserLayer reads what Trash would reveal: the map's own mapper, playlist or bundled layer.
     public static LayerResult Read(VideoLoader loader, bool authoring, string? mapDir, string? bindingDir,
-        BeatmapLevel? level, BeatmapLevel? playlistWrapper, bool quiet)
+        BeatmapLevel? level, BeatmapLevel? playlistWrapper, bool quiet, bool skipUserLayer = false)
     {
         var result = new LayerResult();
         VideoConfig? layer = null;
@@ -37,7 +38,7 @@ internal static class LayerReader
         }
         else if (level != null && bindingDir != null)
         {
-            layer = ReadFile(bindingDir);
+            if (!skipUserLayer) layer = ReadFile(bindingDir);
             kind = ConfigKind.User;
             if (layer == null && mapDir != null)
             {

@@ -16,7 +16,7 @@ using Scene = BeatSaberTheater.Util.Scene;
 
 namespace BeatSaberTheater.Environment;
 
-public class EnvironmentManipulator : IInitializable
+public class EnvironmentManipulator : IInitializable, IDisposable
 {
     private const float CLONED_OBJECT_Z_OFFSET = 200f;
     private const string CLONED_OBJECT_NAME_SUFFIX = " (TheaterClone)";
@@ -102,6 +102,10 @@ public class EnvironmentManipulator : IInitializable
         SceneManager.activeSceneChanged -= SceneChanged;
         _environmentObjectList?.Clear();
     }
+
+    // A menu restart disposes the App container. Without this, every old copy keeps handling scene changes and
+    // keeps pinning its own (stale) PlaybackManager to DontDestroyOnLoad.
+    public void Dispose() => Disable();
 
     private void SceneChanged(UnityEngine.SceneManagement.Scene arg0, UnityEngine.SceneManagement.Scene arg1)
     {

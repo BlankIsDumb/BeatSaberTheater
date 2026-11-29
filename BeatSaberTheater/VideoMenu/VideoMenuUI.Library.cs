@@ -215,12 +215,16 @@ public partial class VideoMenuUI
     private void ApplyLibrarySnapshot(LibrarySnapshot snapshot)
     {
         _libraryHeader.text = snapshot.Assets.Count == 0 ? "No videos in your library yet" :
-            $"{snapshot.Assets.Count} videos, {LibrarySize(snapshot.Assets.Sum(asset => asset.TotalSize))}";
+            $"{snapshot.Assets.Count} {VideoNoun(snapshot.Assets.Count)}, " +
+            $"{LibrarySize(snapshot.Assets.Sum(asset => asset.TotalSize))}";
         _libraryUnusedText.text = $"Unused ({snapshot.UnusedKeys.Count})";
-        var footer = $"Checked {snapshot.MapsChecked} installed maps. Playlists and other game folders aren't counted.";
+        var footer = $"Checked {snapshot.MapsChecked} installed {MapNoun(snapshot.MapsChecked)}. " +
+            "Playlists and other game folders aren't counted.";
         var skipped = snapshot.MapsSkipped + snapshot.MapsUnreadable;
-        if (skipped > 0) footer += $" {skipped} maps couldn't be checked.";
-        if (snapshot.Unreadable > 0) footer += $" {snapshot.Unreadable} library folders couldn't be read (see log).";
+        if (skipped > 0) footer += $" {skipped} {MapNoun(skipped)} couldn't be checked.";
+        if (snapshot.Unreadable > 0)
+            footer += $" {snapshot.Unreadable} library {(snapshot.Unreadable == 1 ? "folder" : "folders")} " +
+                "couldn't be read (see log).";
         _libraryFooter.text = footer;
         RebuildLibraryRows(snapshot);
     }

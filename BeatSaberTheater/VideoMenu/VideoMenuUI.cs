@@ -4,6 +4,7 @@ using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
 using System.Linq;
+using System.Reflection;
 using System.Threading;
 using System.Threading.Tasks;
 using BeatmapEditor3D.DataModels;
@@ -409,8 +410,10 @@ public partial class VideoMenuUI : IInitializable, IDisposable
     public void SetButtonState(bool state)
     {
         var trashable = _currentVideo?.Kind is ConfigKind.User or ConfigKind.Authoring;
-        _deleteButton.interactable = state && trashable;
+        // Show or hide before changing interactable. BSML's icon only follows the button state while it's active and
+        // doesn't re-sync on enable, so disabling a visible icon and re-enabling it while hidden left it dim.
         _deleteButton.gameObject.SetActive(trashable);
+        _deleteButton.interactable = state && trashable;
         if (_deleteConfigHint != null)
             _deleteConfigHint.text = _currentVideo?.Kind == ConfigKind.Authoring
                 ? "Delete this WIP map's video config file. The video file is kept."
@@ -919,7 +922,8 @@ public partial class VideoMenuUI : IInitializable, IDisposable
         var generation = _searchGeneration;
         var title =
             $"[{TheaterFileHelpers.SecondsToString(result.Duration)}] {TheaterFileHelpers.FilterEmoji(result.Title)}";
-        var description = $"{TheaterFileHelpers.FilterEmoji(result.Author)}";
+        // The subtext is rich text (EnsureRichTextSearchRows), so keep the uploader's name literal.
+        var description = $"<noparse>{TheaterFileHelpers.FilterEmoji(result.Author)}</noparse>";
 
         try
         {
@@ -940,10 +944,11 @@ public partial class VideoMenuUI : IInitializable, IDisposable
         try
         {
             var source = VideoSource.Parse(new VideoConfig(result), null, LocalBase.Binding);
+            // Green like the "Downloaded" status; the other format still needs a download, so it takes the Download blue.
             if (_library.TryGetPresent(source, _config.Format, out _, out var otherFormat))
-                description += "   |   In library";
+                description += "   |   <color=#00FF00>In library</color>";
             else if (otherFormat)
-                description += "   |   In library (other format)";
+                description += "   |   <color=#00BEFF>In library (other format)</color>";
         }
         catch (Exception e)
         {
@@ -966,11 +971,44 @@ public partial class VideoMenuUI : IInitializable, IDisposable
 
         _customListTableData.Data.Add(item);
         _rowResults.Add(result);
+        EnsureRichTextSearchRows();
         _customListTableData.TableView.ReloadDataKeepingPosition();
 
         _downloadButton.interactable = _selectedCell != -1;
         _downloadButton.transform.Find("Underline").gameObject.GetComponent<Image>().color = Color.green;
         if (!_searchSaveFailed) _searchResultsLoadingText.gameObject.SetActive(false);
+    }
+
+    // BSML's list style reuses the game's song cell, whose subtext has rich text off, so the "In library" colour tag
+    // printed as text. BSML sets the list's data source once, when the menu is built; wrapping it switches rich text on
+    // for every row the table asks for, including rows created later while scrolling.
+    private void EnsureRichTextSearchRows()
+    {
+        var table = _customListTableData.TableView;
+        if (table.dataSource is not RichTextRows)
+            table.SetDataSource(new RichTextRows(_customListTableData), false);
+    }
+
+    private sealed class RichTextRows(CustomListTableData inner) : TableView.IDataSource
+    {
+        // The song cell's subtext field, looked up by name: naming LevelListTableCell here would need another game
+        // assembly reference. Only the subtext gets rich text; titles stay plain.
+        private static FieldInfo? _subtextField;
+
+        public float CellSize(int idx) => inner.CellSize(idx);
+
+        public int NumberOfCells() => inner.NumberOfCells();
+
+        public TableCell CellForIdx(TableView tableView, int idx)
+        {
+            var cell = inner.CellForIdx(tableView, idx);
+            // Through object: member lookup on the cell's own type would also need that assembly.
+            object row = cell;
+            _subtextField ??= row.GetType().GetField("_songAuthorText",
+                BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
+            if (_subtextField?.GetValue(row) is TMP_Text subtext) subtext.richText = true;
+            return cell;
+        }
     }
 
     public void ShowKeyboard()

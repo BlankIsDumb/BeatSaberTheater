@@ -263,21 +263,33 @@ public class VideoLoader(LoggingService _loggingService, CustomLevelLoader _cust
         {
             return null;
         }
+        catch (JsonException e)
+        {
+            // The file was read, but it isn't a config. Selection skips it, so it counts as absent rather than
+            // unreadable: an unreadable map would keep the library scan incomplete for good.
+            WarnBrokenConfig(configPath, e.Message);
+            return null;
+        }
         catch (Exception e)
         {
             failed = true;
-            _loggingService.Error($"Error parsing video json {configPath}:");
+            _loggingService.Error($"Error reading video json {configPath}:");
             _loggingService.Error(e);
             return null;
         }
 
-        if (videoConfig == null)
-        {
-            failed = true;
-            _loggingService.Error($"Deserializing video config at {configPath} failed.");
-        }
+        if (videoConfig == null) WarnBrokenConfig(configPath, "the file holds no config");
 
         return videoConfig;
+    }
+
+    private readonly ConcurrentDictionary<string, byte> _brokenConfigWarnings = new(StringComparer.OrdinalIgnoreCase);
+
+    private void WarnBrokenConfig(string configPath, string reason)
+    {
+        // Once per file per session; the library scan reads every map's config on each open.
+        if (_brokenConfigWarnings.TryAdd(configPath, 0))
+            _loggingService.Warn($"Ignoring a video config that isn't valid JSON ({reason}): {configPath}");
     }
 
     public void Initialize()
