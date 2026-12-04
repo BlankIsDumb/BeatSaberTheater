@@ -216,12 +216,21 @@ internal class TheaterSettingsViewController
         if (_legacyImport.LatestScan is not { Current: true, Actionable: > 0 } scan) return;
 
         _legacyModalGeneration = scan.Generation;
-        _legacyConfirmText.text = $"Move {scan.Actionable} videos into the library? " +
-            $"{LegacyImport.Size(scan.BytesToCopy)} is copied, then {LegacyImport.Size(scan.BytesToDelete)} " +
-            "of old copies is deleted. Sync settings don't change.";
+        var copy = LegacyImport.Size(scan.BytesToCopy);
+        var delete = LegacyImport.Size(scan.BytesToDelete);
+        // Choose by count, not bytes, so a tiny file never reads as "0.0 MB is copied". Actionable work always has a
+        // copy or an approved delete, so at least one clause applies.
+        var copies = scan.Count(ScanOutcome.Import) > 0;
+        var deletes = scan.DeletionSet.Any();
+        var work = !copies ? $"{delete} of old copies is deleted."
+            : !deletes ? $"{copy} is copied. The old copies stay."
+            : $"{copy} is copied, then {delete} of old copies is deleted.";
+        _legacyConfirmText.text = $"Move {scan.Actionable} {(scan.Actionable == 1 ? "video" : "videos")} into the " +
+            $"library? {work} Sync settings don't change.";
 
+        // The map folder's own name already holds the song and mapper, and it's unique.
         var files = scan.MapDeletes.Select(group =>
-            $"{group.Folder.DisplayName} [{group.Folder.RelativeName}]: {Path.GetFileName(group.Path)} " +
+            $"{group.Folder.RelativeName}: {Path.GetFileName(group.Path)} " +
             $"({LegacyImport.Size(group.Stamp.Length)})").ToArray();
         _legacyMapList.gameObject.SetActive(files.Length > 0);
         // Show first: TextPageScrollView.SetText sizes its scroll range from the text's preferred height, which an
