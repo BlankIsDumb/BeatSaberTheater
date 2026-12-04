@@ -10,11 +10,6 @@
                           hover-hint='Enable or disable video playback and other features&#xD;&#xA;&#xD;&#xA;Recommended: On'></bool-setting>
             <bool-setting apply-on-change="true" text='Wait for Video Before Song' value='wait-for-video'
                           hover-hint='Holds the start of a solo song until its video has loaded (at most 3 seconds), so the video starts in sync from its first frame. Adds up to about 2 seconds to some starts and restarts.&#xD;&#xA;&#xD;&#xA;Default: Off'></bool-setting>
-            <dropdown-list-setting apply-on-change="true" text='Download Quality' value='quality'
-                                   options='modes'></dropdown-list-setting>
-            <dropdown-list-setting apply-on-change="true" text='Format' value='format'
-                                   options='formats'
-                                   hover-hint='Video format used for new downloads.&#xD;&#xA;&#xD;&#xA;MP4 (H.264): Default.&#xD;&#xA;MP4 (VP9): For systems that cannot play H.264, such as Linux/Proton. Usually downloads without conversion, but playback is not guaranteed on every system.&#xD;&#xA;WebM (VP8): Highest compatibility, but every video is converted after downloading, which can take a while.&#xD;&#xA;&#xD;&#xA;Recommended: MP4 (H.264)'></dropdown-list-setting>
             <bool-setting apply-on-change="true" text='Force "Big Mirror" Environment' value='override-environment'
                           hover-hint='Force the use of the Big Mirror environment for songs with videos.&#xD;&#xA;&#xD;&#xA;Recommended: On'></bool-setting>
             <bool-setting apply-on-change="true" text='Disable CustomPlatforms' value='disable-custom-platforms'
@@ -23,6 +18,16 @@
                           hover-hint='Move the screen in 90°/360° levels to always be in the direction the notes come from.&#xD;&#xA;&#xD;&#xA;Recommended: On'></bool-setting>
             <bool-setting apply-on-change="true" text='Show Song Cover on Screen' value='cover-enabled'
                           hover-hint="Shows the song's cover image on screen if the map doesn't have a video.&#xD;&#xA;&#xD;&#xA;This may currently not look great on some environments."></bool-setting>
+        </modifier-container>
+    </tab>
+
+    <tab tags='tabs' tab-name='Downloads'>
+        <modifier-container child-expand-width='true' horizontal-fit='PreferredSize'>
+            <dropdown-list-setting apply-on-change="true" text='Download Quality' value='quality'
+                                   options='modes'></dropdown-list-setting>
+            <dropdown-list-setting apply-on-change="true" text='Format' value='format'
+                                   options='formats'
+                                   hover-hint='Video format used for new downloads.&#xD;&#xA;&#xD;&#xA;MP4 (H.264): Default.&#xD;&#xA;MP4 (VP9): For systems that cannot play H.264, such as Linux/Proton. Usually downloads without conversion, but playback is not guaranteed on every system.&#xD;&#xA;WebM (VP8): Highest compatibility, but every video is converted after downloading, which can take a while.&#xD;&#xA;&#xD;&#xA;Recommended: MP4 (H.264)'></dropdown-list-setting>
             <string-setting apply-on-change="true" text='Download Timeout Seconds' value='download-timeout-seconds'
                           hover-hint="Determines how long to wait while downloading and converting the video before timing out."></string-setting>
             <string-setting apply-on-change="true" text='Search Timeout Seconds' value='search-timeout-seconds'
@@ -68,7 +73,12 @@
                 <text id='legacy-confirm-text' font-size='3.5' align='Center' word-wrapping='true'/>
                 <vertical id='legacy-map-list' spacing='1' child-expand-height='false' preferred-width='94'>
                     <text font-size='3.5' align='Center' text='These files in map folders are deleted:'/>
-                    <text-page id='legacy-map-files' preferred-height='39' preferred-width='94'/>
+                    <!-- The text-page prefab has no LayoutElement, so its own preferred size is ignored. This
+                         container supplies the height and stretches the page to fill it. -->
+                    <vertical preferred-height='36' preferred-width='94' child-control-height='true'
+                              child-expand-height='true' child-control-width='true' child-expand-width='true'>
+                        <text-page id='legacy-map-files'/>
+                    </vertical>
                 </vertical>
                 <horizontal spacing='2'>
                     <button text='Import' on-click='confirm-legacy-import'/>

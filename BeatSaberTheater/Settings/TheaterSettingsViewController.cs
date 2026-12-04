@@ -1,5 +1,6 @@
 using BeatSaberTheater.Video.Selection;
 using System;
+using System.Collections;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
@@ -223,15 +224,33 @@ internal class TheaterSettingsViewController
             $"{group.Folder.DisplayName} [{group.Folder.RelativeName}]: {Path.GetFileName(group.Path)} " +
             $"({LegacyImport.Size(group.Stamp.Length)})").ToArray();
         _legacyMapList.gameObject.SetActive(files.Length > 0);
+        // Show first: TextPageScrollView.SetText sizes its scroll range from the text's preferred height, which an
+        // inactive (hidden) text doesn't compute.
+        _parserParams?.EmitEvent("show-legacy-import");
         if (files.Length > 0)
         {
             // The display names and filenames are data, so TMP should render any markup in them literally.
             var text = _legacyMapFiles.GetComponentInChildren<TextMeshProUGUI>(true);
             if (text != null) text.richText = false;
-            _legacyMapFiles.SetText(string.Join("\n", files));
-            _legacyMapFiles.ScrollTo(0, false);
+            var lines = string.Join("\n", files);
+            SetLegacyMapFiles(lines);
+            StartCoroutine(SetLegacyMapFilesAfterLayout(lines, scan.Generation));
         }
-        _parserParams?.EmitEvent("show-legacy-import");
+    }
+
+    private void SetLegacyMapFiles(string lines)
+    {
+        _legacyMapFiles.SetText(lines);
+        _legacyMapFiles.ScrollTo(0, false);
+    }
+
+    // The modal's layout settles on the next frame, so size the scroll range again once it has.
+    private IEnumerator SetLegacyMapFilesAfterLayout(string lines, int generation)
+    {
+        yield return null;
+        if (_legacyModalGeneration != generation) yield break;
+        Canvas.ForceUpdateCanvases();
+        SetLegacyMapFiles(lines);
     }
 
     [UIAction("confirm-legacy-import")]
