@@ -11,6 +11,7 @@ using BeatSaberMarkupLanguage.Components;
 using BeatSaberTheater.Library;
 using BeatSaberTheater.Settings;
 using BeatSaberTheater.Util;
+using BeatSaberTheater.Video.Selection;
 using HMUI;
 using IPA.Utilities.Async;
 using JetBrains.Annotations;
@@ -51,7 +52,7 @@ public partial class VideoMenuUI
     private bool _libraryFilterUnused;
     private readonly List<LibraryAsset> _libraryRows = new();
     private int _librarySelected = -1;
-    private (string[] Keys, int Generation, bool Unused)? _libraryDeleteKeys;
+    private (string[] Keys, int Generation, bool Unused, int UsageRevision)? _libraryDeleteKeys;
     private bool _libraryDeleting;
     private string? _libraryReloadNotice;
     private readonly Dictionary<string, Sprite> _libraryThumbs = new(StringComparer.Ordinal);
@@ -426,7 +427,7 @@ public partial class VideoMenuUI
             text = $"Delete \"{title}\"? {usage} Its files ({LibrarySize(asset.TotalSize)}) are deleted.";
         }
 
-        _libraryDeleteKeys = (keys, _libraryGeneration, _libraryFilterUnused);
+        _libraryDeleteKeys = (keys, _libraryGeneration, _libraryFilterUnused, snapshot.UsageRevision);
         _libraryDeleteText.text = text;
         _bsmlParserParams.EmitEvent("show-library-delete");
     }
@@ -448,15 +449,15 @@ public partial class VideoMenuUI
         _libraryDeleting = true;
         RefreshLibraryActionButtons();
         if (capture.Unused)
-            RecheckAndDeleteUnused(capture.Keys).LogErrors(_loggingService, "Deleting unused videos");
+            RecheckAndDeleteUnused(capture.Keys, capture.UsageRevision).LogErrors(_loggingService, "Deleting unused videos");
         else
-            StartLibraryDelete(capture.Keys, false, snapshot.UnusedKeys);
+            StartLibraryDelete(capture.Keys, false, snapshot.UnusedKeys, capture.UsageRevision);
     }
 
-    private void StartLibraryDelete(string[] keys, bool requireUnused, ISet<string> unusedKeys)
+    private void StartLibraryDelete(string[] keys, bool requireUnused, ISet<string> unusedKeys, int usageRevision)
     {
         var session = _librarySession;
-        _selectionService.DeleteLibraryAssets(keys, requireUnused, unusedKeys, (_, failures) =>
+        _selectionService.DeleteLibraryAssets(keys, requireUnused, unusedKeys, usageRevision, (_, failures) =>
         {
             _libraryDeleting = false;
             if (!_libraryOpen) return;
@@ -466,7 +467,7 @@ public partial class VideoMenuUI
         });
     }
 
-    private async Task RecheckAndDeleteUnused(string[] keys)
+    private async Task RecheckAndDeleteUnused(string[] keys, int confirmedUsageRevision)
     {
         var generation = _libraryGeneration;
         LibrarySnapshot? fresh = null;
@@ -496,7 +497,17 @@ public partial class VideoMenuUI
                 return;
             }
 
-            StartLibraryDelete(keys, true, fresh.UnusedKeys);
+            if (confirmedUsageRevision != fresh.UsageRevision)
+            {
+                _libraryDeleting = false;
+                foreach (var key in keys)
+                    _loggingService.Info($"Library delete {key}: refused. {VideoSelectionService.LibraryUsageChangedNote}");
+                _libraryReloadNotice = $"Couldn't delete some videos: {VideoSelectionService.LibraryUsageChangedNote}";
+                LoadLibrary();
+                return;
+            }
+
+            StartLibraryDelete(keys, true, fresh.UnusedKeys, fresh.UsageRevision);
         });
     }
 

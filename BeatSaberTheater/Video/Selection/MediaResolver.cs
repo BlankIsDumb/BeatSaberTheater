@@ -34,7 +34,9 @@ internal static class MediaResolver
 
     internal static string? ExplicitMediaPath(VideoConfig effective, Format format)
     {
-        if (effective.DownloadedFormats.TryGetValue(format, out var path) && path != null && IsMatchingFile(path, format))
+        // A config file can hold "downloadedFormats": null, which deserializes to null despite the initializer.
+        if (effective.DownloadedFormats != null && effective.DownloadedFormats.TryGetValue(format, out var path) &&
+            path != null && IsMatchingFile(path, format))
             return path;
         return effective.Source.ExplicitPath is { } explicitPath && IsMatchingFile(explicitPath, format)
             ? explicitPath : null;

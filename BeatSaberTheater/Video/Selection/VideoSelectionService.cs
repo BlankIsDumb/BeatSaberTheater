@@ -41,6 +41,8 @@ internal sealed class DeleteVideoTicket
 internal sealed partial class VideoSelectionService : IInitializable, IDisposable
 {
     internal const string SelectionChangedNote = "The selection changed, so nothing was deleted.";
+    internal const string ImportInProgressNote = "This video is being imported, so nothing was deleted.";
+    internal const string LibraryUsageChangedNote = "The library changed, so nothing was deleted. Check again.";
     internal const string DeleteFailedNote = "Couldn't delete the video. See the log.";
     private readonly PluginConfig _config;
     private readonly VideoLoader _loader;
@@ -58,6 +60,7 @@ internal sealed partial class VideoSelectionService : IInitializable, IDisposabl
     private string? _bindingDir;
     private bool _authoring;
     private bool _disposed;
+    private (string Original, string Copy, VideoSource Source, Format Format)? _unselectedImportDelete;
 
     public VideoSelectionService(PluginConfig config, VideoLoader loader, AssetLibrary library, DownloadRegistry registry,
         LoggingService log, TheaterCoroutineStarter coroutines)
@@ -442,7 +445,7 @@ internal sealed partial class VideoSelectionService : IInitializable, IDisposabl
         if (key != null && Current?.Source.AssetKey == key)
             return Refuse("video choice", "This map already uses this video.", out error);
         if (key != null && _registry.IsDeleteReserved(key))
-            return Refuse("video choice", "This video is being deleted.", out error);
+            return Refuse("video choice", "This video is being deleted or imported.", out error);
         if (!_config.TheaterActive || (_authoring ? _mapDir == null : _bindingDir == null))
             return Refuse("video choice", "No map or editor folder is selected.", out error);
         if (!_authoring && key != null && (Current is { Kind: ConfigKind.User } || IsTurnedOff) &&
@@ -806,6 +809,14 @@ internal sealed partial class VideoSelectionService : IInitializable, IDisposabl
             return false;
         }
 
+        if (_registry.IsImportPath(ticket.Path) ||
+            (video.Source.AssetKey is { } key && _registry.IsDeleteReserved(key)) || LibraryMutationGate.Importing)
+        {
+            _log.Info($"Refused Delete Video for {ticket.Path}. {ImportInProgressNote}");
+            note = ImportInProgressNote;
+            return false;
+        }
+
         note = null;
         BeforeVideoDelete?.Invoke();
         _log.Info($"Delete Video ({ticket.Owner}): {ticket.Path}");
@@ -846,44 +857,80 @@ internal sealed partial class VideoSelectionService : IInitializable, IDisposabl
         return keys;
     }
 
-    internal void DeleteLibraryAssets(IReadOnlyList<string> keys, bool requireUnused, ISet<string>? unusedKeys,
-        Action<int, IReadOnlyList<string>> done)
+    internal void RetirePlaybackForImport()
     {
-        var protectedKeys = requireUnused ? GetLibraryProtectedKeys() : null;
-        var admitted = new List<string>();
-        var failures = new List<string>();
-        foreach (var key in keys)
-        {
-            string? failure = null;
-            if (!_registry.TryReserveDelete(key))
-                failure = "A download for this video is running. Cancel it first.";
-            else if (requireUnused && (unusedKeys?.Contains(key) != true || protectedKeys!.Contains(key)))
-            {
-                failure = "This video is no longer unused.";
-                _registry.ReleaseDelete(key);
-            }
-            else
-                admitted.Add(key);
+        try { BeforeVideoDelete?.Invoke(); }
+        catch (Exception e) { _log.Error(e); }
+    }
 
-            if (failure == null) continue;
-            failures.Add(failure);
-            _log.Info($"Library delete {key}: refused. {failure}");
-        }
+    internal void RefreshAfterImport()
+    {
+        if (!_disposed) Rebuild(SelectionChangeReason.VideoDeleted);
+    }
 
-        if (admitted.Count == 0)
+    internal void DeleteLibraryAssets(IReadOnlyList<string> keys, bool requireUnused, ISet<string>? unusedKeys,
+        int usageRevision, Action<int, IReadOnlyList<string>> done)
+    {
+        const LibraryMutationGate.Kind deletion = LibraryMutationGate.Kind.LibraryDelete;
+        if (!LibraryMutationGate.TryEnter(deletion))
         {
-            done(0, failures);
+            RefuseAll("An import is running. Try again after it finishes.");
             return;
         }
 
+        var admitted = new List<string>();
+        var failures = new List<string>();
         var outcomes = new List<(DeleteOutcome Outcome, string? Error)>();
-        try { BeforeVideoDelete?.Invoke(); }
-        catch (Exception e) { _log.Error(e); }
+        var workerStarted = false;
 
         try
         {
-            // A confirmed delete outlives the view. Only the catalog scan uses the view's cancellation token.
-            _ = Task.Run(() =>
+            if (usageRevision != _library.UsageRevision)
+            {
+                RefuseAll(LibraryUsageChangedNote);
+                return;
+            }
+
+            var protectedKeys = requireUnused ? GetLibraryProtectedKeys() : null;
+            foreach (var key in keys)
+            {
+                string? failure = null;
+                if (!_registry.TryReserveDelete(key))
+                    failure = "A download or import for this video is running. Try again after it finishes.";
+                else if (requireUnused && (unusedKeys?.Contains(key) != true || protectedKeys!.Contains(key)))
+                {
+                    failure = "This video is no longer unused.";
+                    _registry.ReleaseDelete(key);
+                }
+                else
+                    admitted.Add(key);
+
+                if (failure == null) continue;
+                failures.Add(failure);
+                _log.Info($"Library delete {key}: refused. {failure}");
+            }
+
+            if (admitted.Count == 0)
+            {
+                done(0, failures);
+                return;
+            }
+
+            RetirePlaybackForImport();
+            // A confirmed delete outlives the view and owns the gate through Complete, even across a menu restart.
+            Task worker;
+            try { worker = Task.Run(DeleteOnWorker, CancellationToken.None); }
+            catch (Exception e)
+            {
+                _log.Error(e);
+                Complete();
+                admitted.Clear();
+                return;
+            }
+            workerStarted = true;
+            worker.LogErrors(_log, "Deleting library assets");
+
+            async Task DeleteOnWorker()
             {
                 try
                 {
@@ -903,14 +950,24 @@ internal sealed partial class VideoSelectionService : IInitializable, IDisposabl
                 }
                 finally
                 {
-                    UnityMainThreadTaskScheduler.Factory.StartNew(Complete);
+                    try { await UnityMainThreadTaskScheduler.Factory.StartNew(Complete).ConfigureAwait(false); }
+                    finally { LibraryMutationGate.Exit(deletion); }
                 }
-            }, CancellationToken.None);
+            }
         }
-        catch (Exception e)
+        finally
         {
-            _log.Error(e);
-            Complete();
+            if (!workerStarted)
+            {
+                foreach (var key in admitted) _registry.ReleaseDelete(key);
+                LibraryMutationGate.Exit(deletion);
+            }
+        }
+
+        void RefuseAll(string reason)
+        {
+            foreach (var key in keys) _log.Info($"Library delete {key}: refused. {reason}");
+            done(0, keys.Select(_ => reason).ToArray());
         }
 
         void Complete()
@@ -960,10 +1017,28 @@ internal sealed partial class VideoSelectionService : IInitializable, IDisposabl
         if (Current?.Source.AssetKey is { } key) _registry.Cancel(key, _config.Format);
     }
 
+    // A map can be selected just after the main thread hands its unselected file to the worker for deletion.
+    // During that handoff, bind a matching new selection to the already verified copy so it cannot cache the old path.
+    internal void BeginUnselectedImportDelete(string original, string copy, VideoSource source, Format format) =>
+        _unselectedImportDelete = (original, copy, source, format);
+
+    internal void EndUnselectedImportDelete() => _unselectedImportDelete = null;
+
+    internal static bool IsSameImportPath(string? path, string canonicalPath)
+    {
+        if (path == null) return false;
+        return SamePath(Path.GetFullPath(path), canonicalPath);
+    }
+
     private void ResolveCurrent()
     {
         if (Current is not { } video) return;
         video.Resolution = MediaResolver.Resolve(video, _config.Format, _library, _registry);
+        if (_unselectedImportDelete is { } handoff && handoff.Format == _config.Format &&
+            video.Source.AssetKey == handoff.Source.AssetKey && video.Source.Kind == handoff.Source.Kind &&
+            video.Source.YouTubeId == handoff.Source.YouTubeId && video.Source.DownloadUrl == handoff.Source.DownloadUrl &&
+            IsSameImportPath(video.ResolvedPath, handoff.Original))
+            video.Resolution = new Resolution(ResolveState.Present, handoff.Format, handoff.Copy, MediaOwner.Library);
         CopyJobMirror(video);
     }
 

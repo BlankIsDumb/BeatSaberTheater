@@ -60,6 +60,11 @@ internal sealed class LibraryAsset
 internal sealed class AssetLibrary
 {
     private readonly LoggingService _log;
+    // Process-wide, so a snapshot taken in a new App container after a menu restart still sees an older worker's changes.
+    private static int _usageRevision;
+
+    internal int UsageRevision => Volatile.Read(ref _usageRevision);
+    internal void BumpUsageRevision() => Interlocked.Increment(ref _usageRevision);
     internal const string BlockedMessage = "Video library folder can't be verified (see log)";
     private const string ManifestName = "asset.json";
     private static readonly string[] MediaNames = { "video.mp4", "video.vp9.mp4", "video.webm" };
@@ -158,6 +163,26 @@ internal sealed class AssetLibrary
         // The folder read already collected the formats. Reuse it to keep the Search badge within its I/O budget.
         otherFormat = (mediaMask & ~(1 << (int)format)) != 0;
         return false;
+    }
+
+    internal bool TryInspectImportDeleteCopy(VideoSource source, Format format, out string path)
+    {
+        path = "";
+        if (source.AssetKey is not { } key) return false;
+
+        lock (KeyLock(key))
+        {
+            // Playback can recover YouTube identity from a key. Removing the original requires the actual manifest.
+            var folder = LibraryPaths.AssetDir(key);
+            if (!ManagedEntryExists(folder, directory: true)) return false;
+            var manifest = Path.Combine(folder, ManifestName);
+            if (!ManagedEntryExists(manifest) || ReadManifest(manifest)?.Matches(source) != true) return false;
+
+            var candidate = LibraryPaths.AssetMediaPath(key, format);
+            if (!ManagedEntryExists(candidate) || new FileInfo(candidate).Length == 0) return false;
+            path = candidate;
+            return true;
+        }
     }
 
     public PublishResult Publish(VideoSource source, Format format, string stagedFile, AssetMetadata meta)

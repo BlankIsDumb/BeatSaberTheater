@@ -32,6 +32,7 @@ internal sealed class LibrarySnapshot
     public int MapsSkipped { get; init; }
     public int MapsUnreadable { get; init; }
     public int Unreadable { get; init; }
+    public int UsageRevision { get; init; }
     public long CaptureMs { get; init; }
     public long WorkerMs { get; init; }
     public bool Complete => MapsSkipped == 0 && MapsUnreadable == 0;
@@ -84,11 +85,12 @@ internal sealed class LibraryCatalog
     {
         // Capture and dispatch run together on the main thread. The worker uses just this snapshot's timing.
         var captureMs = _captureMs;
-        return Task.Run(() => Scan(levels, protectedKeys, captureMs, token), token);
+        var usageRevision = _library.UsageRevision;
+        return Task.Run(() => Scan(levels, protectedKeys, captureMs, usageRevision, token), token);
     }
 
     private LibrarySnapshot Scan(IReadOnlyList<LevelEntry> levels, ISet<string> protectedKeys, long captureMs,
-        CancellationToken token)
+        int usageRevision, CancellationToken token)
     {
         var stopwatch = Stopwatch.StartNew();
         var assets = _library.ListAssets(token, out var unreadable).OrderByDescending(asset => asset.NewestUtc).ToArray();
@@ -196,6 +198,7 @@ internal sealed class LibraryCatalog
             MapsSkipped = skipped,
             MapsUnreadable = unreadableMaps,
             Unreadable = unreadable,
+            UsageRevision = usageRevision,
             CaptureMs = captureMs,
             WorkerMs = stopwatch.ElapsedMilliseconds
         };

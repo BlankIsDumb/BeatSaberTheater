@@ -34,7 +34,9 @@ internal sealed class DownloadRegistry : YoutubeDLServiceBase, IDisposable
     private readonly ConcurrentDictionary<(string, Format), DownloadJob> _jobs = new();
     private readonly ConcurrentDictionary<(string, Format), string> _errors = new();
     private readonly ConcurrentDictionary<string, byte> _deleting = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, byte> _importPaths = new(StringComparer.OrdinalIgnoreCase);
     private Task _startupCleanup = Task.CompletedTask;
+    internal Task StartupCleanup => _startupCleanup;
     private volatile bool _disposed;
 
     public DownloadRegistry(PluginConfig config, LoggingService log, YtDlpUpdateService updateService, AssetLibrary library)
@@ -98,6 +100,11 @@ internal sealed class DownloadRegistry : YoutubeDLServiceBase, IDisposable
     internal void ReleaseDelete(string key) => _deleting.TryRemove(key, out _);
     internal bool IsDeleteReserved(string key) => _deleting.ContainsKey(key);
 
+    // Import callers pass the canonical path. Delete Video can hold the path as originally configured.
+    internal bool TryReserveImportPath(string path) => _importPaths.TryAdd(path, 0);
+    internal void ReleaseImportPath(string path) => _importPaths.TryRemove(path, out _);
+    internal bool IsImportPath(string path) => _importPaths.ContainsKey(Path.GetFullPath(path));
+
     public void Start(VideoSource source, Format format, VideoQuality.Mode quality, AssetMetadata meta)
     {
         if (_disposed || !source.IsDownloadable || source.AssetKey is not { } key)
@@ -107,7 +114,7 @@ internal sealed class DownloadRegistry : YoutubeDLServiceBase, IDisposable
         }
 
         var id = (key, format);
-        var refusal = IsDeleteReserved(key) ? "the video is being deleted"
+        var refusal = IsDeleteReserved(key) ? "the video is being deleted or imported"
             : !LibrariesAvailable() ? "required tools are missing"
             : _jobs.ContainsKey(id) ? "a job is already running"
             : _library.TryGetPresent(source, format, out _) ? "the format is already present"

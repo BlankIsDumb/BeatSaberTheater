@@ -1,11 +1,21 @@
 using BeatSaberTheater.Video.Selection;
 using System;
 using System.Collections.Generic;
+using System.IO;
+using System.Linq;
 using BeatSaberMarkupLanguage.Attributes;
 using BeatSaberMarkupLanguage.Parser;
 using BeatSaberMarkupLanguage.ViewControllers;
+using BeatSaberTheater.Library;
 using BeatSaberTheater.Util;
+using HMUI;
 using JetBrains.Annotations;
+using TMPro;
+using UnityEngine;
+using UnityEngine.UI;
+using ImportState = BeatSaberTheater.Library.LegacyImport.ImportState;
+using ScanOutcome = BeatSaberTheater.Library.LegacyImport.ScanOutcome;
+using StopReason = BeatSaberTheater.Library.LegacyImport.StopReason;
 using Zenject;
 
 namespace BeatSaberTheater.Settings;
@@ -18,7 +28,18 @@ internal class TheaterSettingsViewController
     [Inject] private PluginConfig _config = null!;
     [Inject] private VideoSelectionService _selectionService = null!;
     [Inject] private DisplaySettings _displaySettings = null!;
+    [Inject] private LegacyImport _legacyImport = null!;
     [UIParams] private readonly BSMLParserParams? _parserParams = null;
+
+    [UIComponent("legacy-find")] private readonly Button _legacyFind = null!;
+    [UIComponent("legacy-action")] private readonly Button _legacyAction = null!;
+    [UIComponent("legacy-action")] private readonly TextMeshProUGUI _legacyActionLabel = null!;
+    [UIComponent("legacy-status")] private readonly TextMeshProUGUI _legacyStatus = null!;
+    [UIComponent("legacy-confirm-text")] private readonly TextMeshProUGUI _legacyConfirmText = null!;
+    [UIComponent("legacy-map-list")] private readonly RectTransform _legacyMapList = null!;
+    [UIComponent("legacy-map-files")] private readonly TextPageScrollView _legacyMapFiles = null!;
+    private bool _legacySubscribed;
+    private int? _legacyModalGeneration;
 
     [UIValue("modes")][UsedImplicitly] private List<object> _qualityModes = VideoQuality.GetModeList();
     [UIValue("formats")][UsedImplicitly] private List<object> _videoFormats = VideoFormats.GetFormatList();
@@ -177,9 +198,126 @@ internal class TheaterSettingsViewController
         set => _config.YtDlpAutoConfig = value;
     }
 
+    [UIAction("find-old-videos")]
+    [UsedImplicitly]
+    private void FindOldVideos() => _legacyImport.Scan();
+
+    [UIAction("legacy-import-action")]
+    [UsedImplicitly]
+    private void LegacyImportAction()
+    {
+        if (_legacyImport.State != ImportState.Idle)
+        {
+            _legacyImport.Stop();
+            return;
+        }
+
+        if (_legacyImport.LatestScan is not { Current: true, Actionable: > 0 } scan) return;
+
+        _legacyModalGeneration = scan.Generation;
+        _legacyConfirmText.text = $"Move {scan.Actionable} videos into the library? " +
+            $"{LegacyImport.Size(scan.BytesToCopy)} is copied, then {LegacyImport.Size(scan.BytesToDelete)} " +
+            "of old copies is deleted. Sync settings don't change.";
+
+        var files = scan.MapDeletes.Select(group =>
+            $"{group.Folder.DisplayName} [{group.Folder.RelativeName}]: {Path.GetFileName(group.Path)} " +
+            $"({LegacyImport.Size(group.Stamp.Length)})").ToArray();
+        _legacyMapList.gameObject.SetActive(files.Length > 0);
+        if (files.Length > 0)
+        {
+            // The display names and filenames are data, so TMP should render any markup in them literally.
+            var text = _legacyMapFiles.GetComponentInChildren<TextMeshProUGUI>(true);
+            if (text != null) text.richText = false;
+            _legacyMapFiles.SetText(string.Join("\n", files));
+            _legacyMapFiles.ScrollTo(0, false);
+        }
+        _parserParams?.EmitEvent("show-legacy-import");
+    }
+
+    [UIAction("confirm-legacy-import")]
+    [UsedImplicitly]
+    private void ConfirmLegacyImport()
+    {
+        var generation = _legacyModalGeneration;
+        CloseLegacyImport();
+        if (generation.HasValue) _legacyImport.Import(generation.Value);
+    }
+
+    [UIAction("cancel-legacy-import")]
+    [UsedImplicitly]
+    private void CloseLegacyImport()
+    {
+        if (!_legacyModalGeneration.HasValue) return;
+        _legacyModalGeneration = null;
+        _parserParams?.EmitEvent("hide-legacy-import");
+    }
+
+    private void RenderLegacyImport()
+    {
+        var state = _legacyImport.State;
+        var scan = _legacyImport.LatestScan;
+        var idle = state == ImportState.Idle;
+        _legacyFind.interactable = idle;
+        _legacyAction.interactable = !idle || scan is { Current: true, Actionable: > 0 };
+        _legacyActionLabel.text = idle ? "Import..." : "Stop";
+
+        var (completed, total) = _legacyImport.Progress;
+        _legacyStatus.text = state switch
+        {
+            ImportState.Scanning => "Checking...",
+            ImportState.Importing => $"Importing {completed} of {total}...",
+            ImportState.Paused => "Paused while you play. It continues in the menu.",
+            _ => LegacyIdleStatus()
+        };
+    }
+
+    private string LegacyIdleStatus()
+    {
+        var lines = new List<string>();
+        if (_legacyImport.LatestRun is { } run)
+        {
+            if (run.Stop == StopReason.Stopped)
+                lines.Add($"Stopped after {run.Completed} of {run.Total}. Run it again to continue.");
+            else if (run.Stop == StopReason.OutOfSpace)
+                lines.Add("Stopped: not enough free space on the library drive.");
+            else
+            {
+                var summary = $"Done: {run.Moved} moved";
+                if (run.Merged > 0) summary += $", {run.Merged} already in the library";
+                if (run.Kept > 0) summary += $", {run.Kept} old copies kept";
+                if (run.Failed > 0) summary += $", {run.Failed} failed (see the log)";
+                lines.Add(summary + ".");
+            }
+        }
+
+        if (_legacyImport.Notice is { } notice) lines.Add(notice);
+        else if (_legacyImport.LatestScan is { Current: true } scan)
+        {
+            if (scan.Actionable == 0) lines.Add("No old videos to import.");
+            var imports = scan.Count(ScanOutcome.Import);
+            var different = scan.Count(ScanOutcome.Keep);
+            var skipped = scan.Count(ScanOutcome.Skip);
+            var unused = scan.Count(ScanOutcome.Unused);
+            if (imports > 0) lines.Add($"To move into the library: {imports} ({LegacyImport.Size(scan.BytesToCopy)})");
+            if (scan.Merges > 0) lines.Add($"Already in the library: {scan.Merges} (old copies will be removed)");
+            if (scan.Vetoed > 0) lines.Add($"Old copies that stay because something still needs them: {scan.Vetoed}");
+            if (different > 0) lines.Add($"Different from the library copy, left alone: {different}");
+            if (skipped > 0) lines.Add($"Skipped: {skipped} (see the log)");
+            if (unused > 0) lines.Add($"Not used by any config, left alone: {unused}");
+        }
+
+        return lines.Count == 0 ? "Not checked yet." : string.Join("\n", lines);
+    }
+
     public override void DidActivate(bool firstActivation, bool addedToHierarchy, bool screenSystemEnabling)
     {
         base.DidActivate(firstActivation, addedToHierarchy, screenSystemEnabling);
+        if (!_legacySubscribed)
+        {
+            _legacyImport.StateChanged += RenderLegacyImport;
+            _legacySubscribed = true;
+        }
+        RenderLegacyImport();
 
         // Values may have been changed in the Theater tab's Display view since this screen was built
         _parserParams?.EmitEvent("refresh-values");
@@ -187,6 +325,12 @@ internal class TheaterSettingsViewController
 
     public override void DidDeactivate(bool removedFromHierarchy, bool screenSystemDisabling)
     {
+        if (_legacySubscribed)
+        {
+            _legacyImport.StateChanged -= RenderLegacyImport;
+            _legacySubscribed = false;
+        }
+        CloseLegacyImport();
         base.DidDeactivate(removedFromHierarchy, screenSystemDisabling);
         try
         {

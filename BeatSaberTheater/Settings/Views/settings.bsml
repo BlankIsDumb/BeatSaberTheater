@@ -54,4 +54,27 @@
                                    hover-hint="Briefly speeds the video up or slows it down to line it up with the song after it starts, skips ahead or resumes. The video is muted in songs, so you won't hear it.&#xD;&#xA;&#xD;&#xA;Before first note: only until the first note.&#xD;&#xA;Any time: also later, like after a pause.&#xD;&#xA;&#xD;&#xA;Default: Any time"></dropdown-list-setting>
         </modifier-container>
     </tab>
+    <tab tags='tabs' tab-name='Library'>
+        <vertical spacing='2' pad='2' preferred-width='86' child-expand-height='false' vertical-fit='PreferredSize'>
+            <text font-size='3.5' word-wrapping='true'
+                  text="Older Theater versions saved each video next to its map. Import moves them into the shared library, so any map can use them and the library screen can manage them. Your sync settings don't change."/>
+            <button id='legacy-find' text='Find old videos' on-click='find-old-videos'/>
+            <text id='legacy-status' font-size='3.5' word-wrapping='true' text='Not checked yet.'/>
+            <button id='legacy-action' text='Import...' on-click='legacy-import-action'/>
+        </vertical>
+        <modal show-event='show-legacy-import' hide-event='hide-legacy-import'
+               click-off-closes='false' move-to-center='true' size-delta-x='100' size-delta-y='72'>
+            <vertical pad='3' spacing='2' child-expand-height='false' vertical-fit='PreferredSize' preferred-width='100'>
+                <text id='legacy-confirm-text' font-size='3.5' align='Center' word-wrapping='true'/>
+                <vertical id='legacy-map-list' spacing='1' child-expand-height='false' preferred-width='94'>
+                    <text font-size='3.5' align='Center' text='These files in map folders are deleted:'/>
+                    <text-page id='legacy-map-files' preferred-height='39' preferred-width='94'/>
+                </vertical>
+                <horizontal spacing='2'>
+                    <button text='Import' on-click='confirm-legacy-import'/>
+                    <button text='Cancel' on-click='cancel-legacy-import'/>
+                </horizontal>
+            </vertical>
+        </modal>
+    </tab>
 </vertical>

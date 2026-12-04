@@ -72,7 +72,7 @@ public sealed class VideoSource
 
         foreach (var format in new[] { VideoFormats.Format.Mp4, VideoFormats.Format.Vp9, VideoFormats.Format.Webm })
         {
-            if (config.DownloadedFormats.TryGetValue(format, out var path))
+            if (config.DownloadedFormats != null && config.DownloadedFormats.TryGetValue(format, out var path))
                 return FromLocal(path ?? "", FullLocalPath(path ?? "", Directory.GetCurrentDirectory()), declaringDir, localBase, null);
         }
 

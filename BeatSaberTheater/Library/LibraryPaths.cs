@@ -50,6 +50,29 @@ internal static class LibraryPaths
         return null;
     }
 
+    internal static bool IsUnderOrEqual(string dir, string path) =>
+        string.Equals(DirectoryPrefix(dir), DirectoryPrefix(path), StringComparison.OrdinalIgnoreCase) ||
+        IsUnder(dir, path);
+
+    internal static bool IsTheaterDownloadInMapFolder(string mapDir, string file)
+    {
+        try
+        {
+            if (FormatOfPath(file) == null ||
+                IsUnderOrEqual(TheaterOstRoot, mapDir) || IsUnderOrEqual(LibraryRoot, mapDir) ||
+                !string.Equals(DirectoryPrefix(Path.GetDirectoryName(Path.GetFullPath(file))!),
+                    DirectoryPrefix(mapDir), StringComparison.OrdinalIgnoreCase)) return false;
+
+            var mapAttributes = File.GetAttributes(mapDir);
+            return (mapAttributes & (FileAttributes.Directory | FileAttributes.ReparsePoint)) == FileAttributes.Directory &&
+                (File.GetAttributes(file) & (FileAttributes.Directory | FileAttributes.ReparsePoint)) == 0;
+        }
+        catch (Exception)
+        {
+            return false;
+        }
+    }
+
     public static bool IsTheaterLegacyMedia(string path)
     {
         try
