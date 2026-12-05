@@ -19,6 +19,12 @@ This mod is a rewrite/successor to the [Cinema mod](https://github.com/Kevga/Bea
 * **Display settings in the Theater tab:** on/off, brightness, screen size, corner roundness, edge softness and
   bloom, applied live.
 * **Brightness Limit:** dims bright scenes and flashes so the screen stays below a level you set.
+* **Shared video library:** each video is downloaded once into `CustomLevels/TheaterLibrary`, and every map that
+  uses it plays that file with its own sync.
+* **Library screen in the Theater tab:** lists every video with the maps that use it. Use a video for this map,
+  delete videos (including all unused ones), or turn a mapper's video off for one map.
+* **Import old videos:** moves the videos that older versions saved next to each map into the library (see
+  [Upgrading from an older version](#upgrading-from-an-older-version)).
 * **Fixes:** the environment override on 1.40.8, deleting a loaded video breaking all playback until a restart, and
   more.
 
@@ -31,6 +37,14 @@ This mod is not yet available on BeatMods and must be installed manually.
 1. Download the latest release from [here](https://github.com/BlankIsDumb/BeatSaberTheater/releases/latest).
 2. Copy the contents of the zip into your current Beat Saber directory (the one with `Beat Saber.exe`).
 3. That's it! Theater is now installed
+
+### Upgrading from an older version
+
+Older Theater versions saved each video in its map's folder. Those videos keep playing, but the library screen
+doesn't manage them. To move them into the library, open Theater's settings (`Theater` in the mod list on the left
+of the main menu), go to the `Library` tab, and select `Find old videos`. It shows what would be copied and deleted
+without changing anything. `Import...` lists the map-folder files it will delete before it starts. Your sync
+settings don't change.
 
 ### Dependencies
 
@@ -87,8 +101,10 @@ Theater uses [yt-dlp](https://github.com/yt-dlp/yt-dlp) to download videos from 
 Most Theater settings can be configured through the in-game settings menu. To access the settings:
 
 1. In Beat Saber, in the list of mods on the left of the main menu, select `Theater`
-2. The "General" tab contains timeout and yt-dlp auto-config settings
-3. The "Visuals" tab contains visual customization options
+2. The "General" tab turns Theater on or off and holds the environment and gameplay options
+3. The "Downloads" tab contains download quality, format, timeout and yt-dlp auto-config settings
+4. The "Visuals" tab contains visual customization and sync options
+5. The "Library" tab imports videos saved by older versions
 
 The **yt-dlp Auto Config** toggle controls how Theater handles yt-dlp configuration files:
 
