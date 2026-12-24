@@ -6,8 +6,10 @@ videos for your favorite songs while you play!
 This mod is a rewrite/successor to the [Cinema mod](https://github.com/Kevga/BeatSaberCinema).
 
 > **This is a fork** of [BeatSaberTheater](https://github.com/BeatSaberTheater/BeatSaberTheater), made for **Beat Saber 1.40.8**
-> and mostly vibecoded, multiple independent agents check and in game test were run (no shit, im the player).
+> and mostly vibecoded, multiple independent agent checks and in game test were ran (no shit, im the player).
 > For the original mod, see the upstream repository.
+
+**This fork is not compatible with upstream repository once your library is migrated.** Do not migrate the library if you are only trying it out, this fork can read videos from both legacy and new file paths but not the other way round, nor can you undo the migration.
 
 ### What this fork adds
 
@@ -23,6 +25,9 @@ This mod is a rewrite/successor to the [Cinema mod](https://github.com/Kevga/Bea
   uses it plays that file with its own sync.
 * **Library screen in the Theater tab:** lists every video with the maps that use it. Use a video for this map,
   delete videos (including all unused ones), or turn a mapper's video off for one map.
+* **Trim:** cuts parts out of a video, for example to fit a full music video to a TV-size map. Place the cuts yourself, or
+  let **Auto** find them by matching the audio. It renders a new video into the library and keeps the original. Needs
+  FFmpeg 5.1 or newer.
 * **Import old videos:** moves the videos that older versions saved next to each map into the library (see
   [Upgrading from an older version](#upgrading-from-an-older-version)).
 * **Fixes:** the environment override on 1.40.8, deleting a loaded video breaking all playback until a restart, and

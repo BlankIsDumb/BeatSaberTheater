@@ -280,7 +280,7 @@ public class YtDlpUpdateService : IInitializable
         }
         finally
         {
-            try { File.Delete(replacement); }
+            try { if (File.Exists(replacement)) File.Delete(replacement); }
             catch (Exception ex) { _loggingService.Warn($"Could not delete '{replacement}': {ex.Message}"); }
         }
     }
