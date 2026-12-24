@@ -313,6 +313,8 @@ internal sealed class DownloadJob
     {
         if (raw.Contains("The uploader has not made this video available in your country"))
             return "Video is geo-restricted";
+        if (raw.Contains("Sign in to confirm your age"))
+            return "Video is age-restricted";
         var line = Regex.Match(raw, @"(?m)^ERROR: \[(?<type>[^\]]+)\]");
         var type = line.Success ? line.Groups["type"].Value.FirstCharToUpper() : "Unknown";
         return $"{type} error. See log for details.";

@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Linq;
+using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using BeatSaberTheater.Sync;
@@ -19,16 +20,24 @@ internal sealed class TrimFfmpeg
     public TrimFfmpeg(LoggingService log) => _log = log;
     internal static string BuiltIn => Path.Combine(TheaterFileHelpers.TheaterLibsPath, "ffmpeg.exe");
 
+    private static readonly Dictionary<(string Path, long Size, long Modified), string> VersionCache = new();
+
     internal async Task<string> Version(string ffmpeg, CancellationToken token)
     {
+        var file = new FileInfo(ffmpeg);
+        var stamp = (file.FullName, file.Length, file.LastWriteTimeUtc.Ticks);
+        lock (VersionCache) if (VersionCache.TryGetValue(stamp, out var cached)) return cached;
         var result = await Run(ffmpeg, "-version", token, timeoutSeconds: 15).ConfigureAwait(false);
-        return result.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries)
+        var version = result.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries)
             .FirstOrDefault(line => line.StartsWith("ffmpeg version", StringComparison.Ordinal)) ?? "";
+        lock (VersionCache) VersionCache[stamp] = version;
+        return version;
     }
 
     // Process ownership lives on the worker. The cancellation callback never blocks Unity to terminate a job.
+    // With stderrLine, stderr goes to it line by line and only its last few KB are kept for error messages.
     internal Task<string> Run(string path, string args, CancellationToken token,
-        Action<string>? progress = null, int timeoutSeconds = 0) => Task.Run(async () =>
+        Action<string>? progress = null, int timeoutSeconds = 0, Action<string>? stderrLine = null) => Task.Run(async () =>
     {
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token);
         if (timeoutSeconds > 0) timeout.CancelAfter(TimeSpan.FromSeconds(timeoutSeconds));
@@ -43,7 +52,7 @@ internal sealed class TrimFfmpeg
             }
         };
         group.Start(process);
-        var error = process.StandardError.ReadToEndAsync();
+        var error = ReadError(process.StandardError, stderrLine);
         var output = ReadOutput(process.StandardOutput, progress);
         var drained = Task.WhenAll(error, output);
         var stop = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -66,6 +75,22 @@ internal sealed class TrimFfmpeg
         }
         return error.Result + "\n" + output.Result;
     }, token);
+
+    private static async Task<string> ReadError(StreamReader reader, Action<string>? stderrLine)
+    {
+        if (stderrLine == null) return await reader.ReadToEndAsync().ConfigureAwait(false);
+        const int keep = 4096;
+        var tail = new StringBuilder();
+        while (await reader.ReadLineAsync().ConfigureAwait(false) is { } line)
+        {
+            stderrLine(line);
+            tail.Append(line).Append('\n');
+            if (tail.Length > 2 * keep) tail.Remove(0, tail.Length - keep);
+        }
+
+        if (tail.Length > keep) tail.Remove(0, tail.Length - keep);
+        return tail.ToString();
+    }
 
     private static async Task<string> ReadOutput(StreamReader reader, Action<string>? progress)
     {

@@ -32,68 +32,96 @@ public class VideoLoader(LoggingService _loggingService, CustomLevelLoader _cust
     private static readonly ConcurrentDictionary<string, int> BundledOffsets = new();
     private static readonly ConcurrentDictionary<string, float> BundledSpeeds = new();
 
-    // Plugin.OnDisable still uses this entry point. The selection service owns the actual watchers.
-    internal static event Action? WatcherShutdownRequested;
-    public static void StopFileSystemWatcher() => WatcherShutdownRequested?.Invoke();
-
+    // Cached per menu container: a settings restart replaces the container and the objects in it. Main thread.
+    private static DiContainer? _menuObjectsContainer;
     private static BeatmapLevelsModel? _beatmapLevelsModel;
+    private static BeatmapLevelsEntitlementModel? _beatmapLevelsEntitlementModel;
+    private static AudioClipAsyncLoader? _audioClipAsyncLoader;
+
+    private static void RefreshMenuObjects()
+    {
+        var container = Plugin._menuContainer;
+        if (ReferenceEquals(container, _menuObjectsContainer)) return;
+        if (container == null)
+        {
+            _beatmapLevelsModel = null;
+            _beatmapLevelsEntitlementModel = null;
+            _audioClipAsyncLoader = null;
+        }
+        else
+        {
+            var model = container.Resolve<BeatmapLevelsModel>();
+            var audioLoader = container.Resolve<AudioClipAsyncLoader>();
+            _beatmapLevelsModel = model;
+            _beatmapLevelsEntitlementModel = model._entitlements;
+            _audioClipAsyncLoader = audioLoader;
+        }
+
+        _menuObjectsContainer = container;
+    }
 
     public static BeatmapLevelsModel BeatmapLevelsModel
     {
         get
         {
-            if (_beatmapLevelsModel == null) _beatmapLevelsModel = Plugin._menuContainer.Resolve<BeatmapLevelsModel>();
-
-            return _beatmapLevelsModel;
+            RefreshMenuObjects();
+            return _beatmapLevelsModel!;
         }
     }
-
-    private static BeatmapLevelsEntitlementModel? _beatmapLevelsEntitlementModel;
 
     private static BeatmapLevelsEntitlementModel BeatmapLevelsEntitlementModel
     {
         get
         {
-            if (_beatmapLevelsEntitlementModel == null)
-                _beatmapLevelsEntitlementModel = BeatmapLevelsModel._entitlements;
-
-            return _beatmapLevelsEntitlementModel;
+            RefreshMenuObjects();
+            return _beatmapLevelsEntitlementModel!;
         }
     }
 
-    private static AudioClipAsyncLoader AudioClipAsyncLoader
+    private static AudioClipAsyncLoader? AudioClipAsyncLoader
     {
         get
         {
-            if (_audioClipAsyncLoader == null)
-                _audioClipAsyncLoader = Plugin._menuContainer.Resolve<AudioClipAsyncLoader>();
-
+            RefreshMenuObjects();
             return _audioClipAsyncLoader;
         }
     }
 
-    private static AudioClipAsyncLoader? _audioClipAsyncLoader;
-
+    // SongCore raises this on the main thread: read the official levels here, before the worker.
     internal static void IndexMaps(Loader? loader,
         ConcurrentDictionary<string, BeatmapLevel>? beatmapLevels)
     {
-        Task.Run(IndexMapsAsync);
+        List<BeatmapLevel> officialMaps;
+        try
+        {
+            officialMaps = GetOfficialMaps();
+        }
+        catch (Exception e)
+        {
+            Plugin._log.Warn($"Couldn't list official levels for the video index: {e.Message}");
+            officialMaps = new List<BeatmapLevel>();
+        }
+
+        Task.Run(() => IndexMapsAsync(officialMaps));
     }
 
-    private static async Task IndexMapsAsync()
+    private static async Task IndexMapsAsync(List<BeatmapLevel> officialMaps)
     {
         Plugin._log.Debug("Indexing maps...");
         var stopwatch = new Stopwatch();
         stopwatch.Start();
 
-        var officialMaps = GetOfficialMaps();
+        // Once per run: most levels have no binding folder, so they need no probe.
+        var index = LibraryPaths.BindingFolderIndex.Capture(out var indexError);
+        if (indexError != null)
+            Plugin._log.Debug($"Couldn't list binding folders, probing each level: {indexError.Message}");
 
         void Action()
         {
             var options = new ParallelOptions
             { MaxDegreeOfParallelism = Math.Max(1, System.Environment.ProcessorCount / 2 - 1) };
-            Parallel.ForEach(Loader.CustomLevels, options, IndexMap);
-            if (officialMaps.Count > 0) Parallel.ForEach(officialMaps, options, IndexMap);
+            Parallel.ForEach(Loader.CustomLevels, options, pair => IndexMap(pair.Value, index));
+            if (officialMaps.Count > 0) Parallel.ForEach(officialMaps, options, level => IndexMap(level, index));
         }
 
         var loadingTask = new Task(Action, CancellationToken.None);
@@ -104,30 +132,38 @@ public class VideoLoader(LoggingService _loggingService, CustomLevelLoader _cust
         Plugin._log.Debug($"Indexing took {stopwatch.ElapsedMilliseconds} ms");
     }
 
+    // Main thread. Empty when there is no menu container yet.
     internal static List<BeatmapLevel> GetOfficialMaps()
     {
         var officialMaps = new List<BeatmapLevel>();
+        RefreshMenuObjects();
+        if (_beatmapLevelsModel is not { } model) return officialMaps;
 
         void AddOfficialPackCollection(BeatmapLevelsRepository beatmapLevelsRepository)
         {
             officialMaps.AddRange(beatmapLevelsRepository.beatmapLevelPacks.SelectMany(pack => pack._beatmapLevels));
         }
 
-        AddOfficialPackCollection(BeatmapLevelsModel.ostAndExtrasBeatmapLevelsRepository);
-        AddOfficialPackCollection(BeatmapLevelsModel.dlcBeatmapLevelsRepository);
+        AddOfficialPackCollection(model.ostAndExtrasBeatmapLevelsRepository);
+        AddOfficialPackCollection(model.dlcBeatmapLevelsRepository);
 
         return officialMaps;
     }
 
-    private static void IndexMap(KeyValuePair<string, BeatmapLevel> levelKeyValuePair)
+    private static void IndexMap(BeatmapLevel level, LibraryPaths.BindingFolderIndex? index)
     {
-        IndexMap(levelKeyValuePair.Value);
-    }
+        if (index == null)
+        {
+            SetIndexed(level.levelID, File.Exists(GetConfigPath(GetTheaterLevelPath(level))) ||
+                File.Exists(GetConfigPath(LibraryPaths.FallbackBindingDir(level.levelID))));
+            return;
+        }
 
-    private static void IndexMap(BeatmapLevel level)
-    {
-        SetIndexed(level.levelID, File.Exists(GetConfigPath(GetTheaterLevelPath(level))) ||
-            File.Exists(GetConfigPath(LibraryPaths.FallbackBindingDir(level.levelID))));
+        var primary = GetTheaterLevelPath(level);
+        var hasVideo = index.HasPrimary(primary) && File.Exists(GetConfigPath(primary));
+        if (!hasVideo && index.HasFallback(level.levelID, out var fallback))
+            hasVideo = File.Exists(GetConfigPath(fallback!));
+        SetIndexed(level.levelID, hasVideo);
     }
 
     internal static void SetIndexed(string levelId, bool hasVideo)
@@ -185,30 +221,36 @@ public class VideoLoader(LoggingService _loggingService, CustomLevelLoader _cust
         return level.GetType() == typeof(BeatmapLevelSO);
     }
 
-    public static async Task<AudioClip?> GetAudioClipForLevel(BeatmapLevel level)
+    // The game's loader counts references per clip. Every successful load returns the handle that releases it.
+    public static async Task<(AudioClip? Clip, SongAudioLoad? Load)> GetAudioClipForLevel(BeatmapLevel level)
     {
-        if (!IsDlcSong(level)) return await LoadAudioClipAsync(level);
-
-        var beatmapLevelLoader = (BeatmapLevelLoader)BeatmapLevelsModel.levelLoader;
-        if (beatmapLevelLoader._loadedBeatmapLevelDataCache.TryGetFromCache(level.levelID, out var beatmapLevelData))
+        if (IsDlcSong(level))
         {
-            Plugin._log.Debug("Getting audio clip from async cache");
-            return await _audioClipAsyncLoader.LoadSong(beatmapLevelData);
+            var beatmapLevelLoader = (BeatmapLevelLoader)BeatmapLevelsModel.levelLoader;
+            if (beatmapLevelLoader._loadedBeatmapLevelDataCache.TryGetFromCache(level.levelID, out var beatmapLevelData) &&
+                AudioClipAsyncLoader is { } songLoader)
+            {
+                Plugin._log.Debug("Getting audio clip from async cache");
+                var songClip = await songLoader.LoadSong(beatmapLevelData);
+                return songClip == null ? (null, null) : (songClip, new SongAudioLoad(songLoader, null, beatmapLevelData));
+            }
         }
 
         return await LoadAudioClipAsync(level);
     }
 
-    private static async Task<AudioClip?> LoadAudioClipAsync(BeatmapLevel level)
+    private static async Task<(AudioClip? Clip, SongAudioLoad? Load)> LoadAudioClipAsync(BeatmapLevel level)
     {
-        var loaderTask = AudioClipAsyncLoader?.LoadPreview(level);
+        var audioLoader = AudioClipAsyncLoader;
+        var loaderTask = audioLoader?.LoadPreview(level);
         if (loaderTask == null)
         {
             Plugin._log.Error("AudioClipAsyncLoader.LoadPreview() failed");
-            return null;
+            return (null, null);
         }
 
-        return await loaderTask;
+        var clip = await loaderTask;
+        return clip == null ? (null, null) : (clip, new SongAudioLoad(audioLoader!, level, null));
     }
 
     public static async Task<EntitlementStatus> GetEntitlementForLevel(BeatmapLevel level)
@@ -237,9 +279,15 @@ public class VideoLoader(LoggingService _loggingService, CustomLevelLoader _cust
     public static string GetTheaterLevelPath(BeatmapLevel level) => LibraryPaths.PrimaryBindingDir(level);
 
     internal static bool IsWipFolder(string? path) => path != null &&
-        (path.Contains(WIP_MAPS_FOLDER) || Loader.SeparateSongFolders.Any(folder =>
-            (folder.SongFolderEntry.Pack == FolderLevelPack.CustomWIPLevels || folder.SongFolderEntry.WIP) &&
-            path.Contains(new DirectoryInfo(folder.SongFolderEntry.Path).Name)));
+        (path.Contains(WIP_MAPS_FOLDER) || IsWipFolder(path, WipFolderNames()));
+
+    // The separate WIP song folders' names, for callers that check many paths at once.
+    internal static string[] WipFolderNames() => Loader.SeparateSongFolders
+        .Where(folder => folder.SongFolderEntry.Pack == FolderLevelPack.CustomWIPLevels || folder.SongFolderEntry.WIP)
+        .Select(folder => new DirectoryInfo(folder.SongFolderEntry.Path).Name).ToArray();
+
+    internal static bool IsWipFolder(string? path, string[] wipFolderNames) => path != null &&
+        (path.Contains(WIP_MAPS_FOLDER) || wipFolderNames.Any(path.Contains));
 
     internal VideoConfig? LoadConfig(string configPath, bool quiet = false) =>
         LoadConfig(configPath, quiet, out _);
@@ -294,6 +342,9 @@ public class VideoLoader(LoggingService _loggingService, CustomLevelLoader _cust
 
     public void Initialize()
     {
+        // The defaults are static: a settings restart's new container doesn't parse them again.
+        if (!BundledConfigs.IsEmpty) return;
+
         // Read the embedded defaults synchronously through their resource stream at app initialization.
         using var stream = Assembly.GetExecutingAssembly()
             .GetManifestResourceStream("BeatSaberTheater.Resources.configs.json");
@@ -317,6 +368,33 @@ public class VideoLoader(LoggingService _loggingService, CustomLevelLoader _cust
             BundledOffsets.TryAdd(config.levelID, config.config.offset);
             BundledSpeeds.TryAdd(config.levelID, config.config.PlaybackSpeed);
         }
+    }
+}
+
+// One outstanding reference on the game's audio clip cache, released with the call matching the load.
+public sealed class SongAudioLoad
+{
+    private readonly AudioClipAsyncLoader _loader;
+    private readonly BeatmapLevel? _level;
+    private readonly IBeatmapLevelData? _data;
+    private bool _released;
+
+    internal SongAudioLoad(AudioClipAsyncLoader loader, BeatmapLevel? level, IBeatmapLevelData? data)
+    {
+        _loader = loader;
+        _level = level;
+        _data = data;
+    }
+
+    public string Description => _data != null ? "LoadSong" : $"LoadPreview {_level?.levelID}";
+
+    // Once per load, never more.
+    public void Release()
+    {
+        if (_released) return;
+        _released = true;
+        if (_data != null) _loader.UnloadSong(_data);
+        else if (_level != null) _loader.UnloadPreview(_level);
     }
 }
 

@@ -2,6 +2,7 @@ using System;
 using System.Collections.Concurrent;
 using System.IO;
 using System.Linq;
+using System.Threading;
 using System.Threading.Tasks;
 using BeatSaberTheater.Services;
 using BeatSaberTheater.Settings;
@@ -55,22 +56,106 @@ internal sealed class DownloadRegistry : YoutubeDLServiceBase, IDisposable
         base.Initialize();
         _startupCleanup = Task.Run(() =>
         {
-            try
+            CleanDownloadStaging();
+            CleanTrimStagingOnce();
+            CleanLeftoverTempFilesOnce();
+        });
+    }
+
+    private void CleanDownloadStaging()
+    {
+        try
+        {
+            if (!Directory.Exists(LibraryPaths.StagingRoot)) return;
+            if ((File.GetAttributes(LibraryPaths.StagingRoot) & FileAttributes.ReparsePoint) != 0)
             {
-                if (!Directory.Exists(LibraryPaths.StagingRoot)) return;
-                if ((File.GetAttributes(LibraryPaths.StagingRoot) & FileAttributes.ReparsePoint) != 0)
+                _loggingService.Warn("Skipped startup cleanup of a linked download staging directory.");
+                return;
+            }
+            foreach (var dir in Directory.EnumerateDirectories(LibraryPaths.StagingRoot))
+            {
+                try { Directory.Delete(dir, true); }
+                catch (Exception e) { _loggingService.Warn($"Could not clear download staging {dir}: {e}"); }
+            }
+        }
+        catch (Exception e) { _loggingService.Warn(e); }
+    }
+
+    // Once per process, never alongside a render: this task runs again on every settings restart, and a render keeps
+    // running across one. If the gate is taken, the render's own PrepareStaging cleans later.
+    private void CleanTrimStagingOnce()
+    {
+        if (TrimRenderer.StagingCleaned || !LibraryMutationGate.TryEnter(LibraryMutationGate.Kind.Trim)) return;
+        try
+        {
+            if (TrimRenderer.StagingCleaned) return;
+            var root = LibraryPaths.TrimStagingRoot;
+            if (Directory.Exists(root))
+            {
+                if ((File.GetAttributes(root) & FileAttributes.ReparsePoint) != 0)
                 {
-                    _loggingService.Warn("Skipped startup cleanup of a linked download staging directory.");
+                    _loggingService.Warn("Skipped startup cleanup of a linked trim staging directory.");
                     return;
                 }
-                foreach (var dir in Directory.EnumerateDirectories(LibraryPaths.StagingRoot))
+
+                foreach (var dir in Directory.EnumerateDirectories(root)) TrimRenderer.CleanStage(dir, _loggingService);
+            }
+
+            TrimRenderer.MarkStagingCleaned();
+        }
+        catch (Exception e) { _loggingService.Warn(e); }
+        finally { LibraryMutationGate.Exit(LibraryMutationGate.Kind.Trim); }
+    }
+
+    private static int _tempFilesCleaned;
+
+    // AtomicFile's .tmp-* files that a crash left next to their targets. Once per process.
+    private void CleanLeftoverTempFilesOnce()
+    {
+        if (Interlocked.Exchange(ref _tempFilesCleaned, 1) != 0) return;
+        var cutoff = DateTime.UtcNow.AddMinutes(-10);
+        foreach (var root in new[] { LibraryPaths.LibraryRoot, LibraryPaths.TheaterOstRoot })
+        {
+            try
+            {
+                if (!Directory.Exists(root) || IsLink(root)) continue;
+                foreach (var dir in Directory.EnumerateDirectories(root))
                 {
-                    try { Directory.Delete(dir, true); }
-                    catch (Exception e) { _loggingService.Warn($"Could not clear download staging {dir}: {e}"); }
+                    if (IsLink(dir)) continue;
+                    if (root == LibraryPaths.TheaterOstRoot &&
+                        string.Equals(Path.GetFileName(dir), "_byid", StringComparison.OrdinalIgnoreCase))
+                    {
+                        foreach (var hashed in Directory.EnumerateDirectories(dir))
+                            if (!IsLink(hashed)) CleanTempFiles(hashed, cutoff);
+                        continue;
+                    }
+
+                    CleanTempFiles(dir, cutoff);
                 }
             }
-            catch (Exception e) { _loggingService.Warn(e); }
-        });
+            catch (Exception e) { _loggingService.Warn($"Could not check {root} for leftover temp files: {e.Message}"); }
+        }
+
+        static bool IsLink(string path) => (File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0;
+
+        void CleanTempFiles(string dir, DateTime before)
+        {
+            try
+            {
+                foreach (var file in Directory.EnumerateFiles(dir, ".tmp-*"))
+                {
+                    var info = new FileInfo(file);
+                    if ((info.Attributes & FileAttributes.ReparsePoint) != 0 || info.LastWriteTimeUtc >= before) continue;
+                    try
+                    {
+                        info.Delete();
+                        _loggingService.Debug($"Deleted leftover temp file {file}");
+                    }
+                    catch (Exception e) { _loggingService.Warn($"Could not delete leftover temp file {file}: {e.Message}"); }
+                }
+            }
+            catch (Exception e) { _loggingService.Debug($"Could not check {dir} for leftover temp files: {e.Message}"); }
+        }
     }
 
     public void Dispose()

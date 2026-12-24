@@ -75,12 +75,12 @@ internal static class AutoTrim
     }
 
     public static Task<AutoTrimResult> AnalyzeAsync(string ffmpegPath, string songPath, string videoPath,
-        float speed, CancellationToken token) => Task.Run(async () =>
+        float speed, CancellationToken token, bool useCache = false) => Task.Run(async () =>
     {
         var clock = Stopwatch.StartNew();
         var scoresBySlice = new Dictionary<SyncSlice, (float[] Scores, int Zero)>();
         var (analysis, song, video) = await SyncAnalyzer.AnalyzeEnvelopesAsync(ffmpegPath, songPath, videoPath, speed,
-            token, (slice, scores, zero) => scoresBySlice.Add(slice, (scores, zero))).ConfigureAwait(false);
+            token, (slice, scores, zero) => scoresBySlice.Add(slice, (scores, zero)), useCache).ConfigureAwait(false);
         var result = new AutoTrimResult { Analysis = analysis };
         var slices = analysis.Slices;
         var incumbent = new Alignment();
@@ -257,11 +257,11 @@ internal static class AutoTrim
     // Align refines one rough jump. Stage 1 finds the best offset within 6 s of it, scored on up to 12 s of song after
     // the cut. Stage 2 places the cut between the previous piece's offset and that one, like Auto's cut search.
     public static Task<TrimAlignResult> AlignCutAsync(string ffmpegPath, string songPath, string videoPath, float speed,
-        IReadOnlyList<TrimPiece> pieces, int index, CancellationToken token) => Task.Run(async () =>
+        IReadOnlyList<TrimPiece> pieces, int index, CancellationToken token, bool useCache = false) => Task.Run(async () =>
     {
         if (index < 1 || index >= pieces.Count) return new TrimAlignResult { Reason = "no cut selected" };
         var (analysis, song, video) = await SyncAnalyzer.AnalyzeEnvelopesAsync(ffmpegPath, songPath, videoPath, speed,
-            token).ConfigureAwait(false);
+            token, useCache: useCache).ConfigureAwait(false);
         return Align(song, video, analysis.SongSeconds * 1000, analysis.VideoSeconds * 1000, speed, pieces, index,
             token);
     }, token);

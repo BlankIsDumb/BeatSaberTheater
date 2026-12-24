@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Security;
 using BeatSaberTheater.Util;
@@ -19,8 +20,10 @@ internal sealed class LayerResult
 internal static class LayerReader
 {
     // skipUserLayer reads what Trash would reveal: the map's own mapper, playlist or bundled layer.
+    // mapConfigNames (library scan only): the config file names a listing of mapDir found, or null to probe mapDir.
     public static LayerResult Read(VideoLoader loader, bool authoring, string? mapDir, string? bindingDir,
-        BeatmapLevel? level, BeatmapLevel? playlistWrapper, bool quiet, bool skipUserLayer = false)
+        BeatmapLevel? level, BeatmapLevel? playlistWrapper, bool quiet, bool skipUserLayer = false,
+        IReadOnlyCollection<string>? mapConfigNames = null)
     {
         var result = new LayerResult();
         VideoConfig? layer = null;
@@ -32,7 +35,7 @@ internal static class LayerReader
             if (mapDir != null)
             {
                 sourceDir = mapDir;
-                layer = ReadFile(mapDir);
+                layer = ReadFile(mapDir, mapConfigNames);
                 kind = ConfigKind.Authoring;
             }
         }
@@ -42,7 +45,7 @@ internal static class LayerReader
             kind = ConfigKind.User;
             if (layer == null && mapDir != null)
             {
-                layer = ReadFile(mapDir);
+                layer = ReadFile(mapDir, mapConfigNames);
                 kind = ConfigKind.Mapper;
                 sourceDir = mapDir;
             }
@@ -74,8 +77,26 @@ internal static class LayerReader
 
         return result;
 
-        VideoConfig? ReadFile(string dir)
+        VideoConfig? ReadFile(string dir, IReadOnlyCollection<string>? listed = null)
         {
+            if (listed != null)
+            {
+                // The same priority as GetConfigPath: the legacy name wins.
+                if (Contains(listed, VideoLoader.LEGACY_CONFIG_FILENAME))
+                    file = Path.Combine(dir, VideoLoader.LEGACY_CONFIG_FILENAME);
+                else if (Contains(listed, VideoLoader.CONFIG_FILENAME))
+                    file = Path.Combine(dir, VideoLoader.CONFIG_FILENAME);
+                else
+                {
+                    file = null;
+                    return null;
+                }
+
+                var listedConfig = loader.LoadConfig(file, quiet, out var listedFailed);
+                result.ReadFailed |= listedFailed;
+                return listedConfig;
+            }
+
             try
             {
                 file = VideoLoader.GetConfigPath(dir, strict: quiet);
@@ -90,5 +111,12 @@ internal static class LayerReader
             result.ReadFailed |= failed;
             return config;
         }
+    }
+
+    private static bool Contains(IReadOnlyCollection<string> names, string name)
+    {
+        foreach (var candidate in names)
+            if (string.Equals(candidate, name, StringComparison.OrdinalIgnoreCase)) return true;
+        return false;
     }
 }

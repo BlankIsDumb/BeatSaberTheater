@@ -83,7 +83,6 @@ internal class Plugin
         BSEvents.lateMenuSceneLoadedFresh -= OnMenuSceneLoadedFresh;
         Loader.SongsLoadedEvent -= VideoLoader.IndexMaps;
 
-        VideoLoader.StopFileSystemWatcher();
         foreach (var capability in Capability) Collections.DeregisterCapability(capability);
     }
 

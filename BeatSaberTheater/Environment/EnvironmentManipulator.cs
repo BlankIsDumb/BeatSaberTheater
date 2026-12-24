@@ -361,8 +361,8 @@ public class EnvironmentManipulator : IInitializable, IDisposable
                     _playbackManager.AddScreenToVideoPlayer(screen.gameObject, curvedSurface, customBloomPrePass);
                 }
 
-                screen.GetComponent<Renderer>().material =
-                    _playbackManager.GetVideoPlayerFirstScreen()?.GetComponent<Renderer>().material;
+                screen.GetComponent<Renderer>().sharedMaterial =
+                    _playbackManager.GetVideoPlayerFirstScreen()?.GetComponent<Renderer>().sharedMaterial;
                 var directionalLight = screen.Find("TheaterDirectionalLight");
                 if (directionalLight != null)
                     Object.Destroy(directionalLight.gameObject);

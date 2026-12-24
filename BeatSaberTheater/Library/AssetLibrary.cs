@@ -16,7 +16,8 @@ using Format = BeatSaberTheater.Settings.VideoFormats.Format;
 namespace BeatSaberTheater.Library;
 
 internal enum AssetFolderState { Absent, Empty, Verified, Unverifiable }
-internal enum PublishResult { Published, AlreadyPresent, Failed, Refused }
+internal enum PublishResult { Published, AlreadyPresent, Failed, Refused, Replaced, InUse }
+internal enum TrimDestination { Proceed, Refused, InUse, AlreadyVerified }
 
 internal sealed class AssetMetadata
 {
@@ -72,6 +73,7 @@ internal sealed class AssetLibrary
     internal int UsageRevision => Volatile.Read(ref _usageRevision);
     internal void BumpUsageRevision() => Interlocked.Increment(ref _usageRevision);
     internal const string BlockedMessage = "Video library folder can't be verified (see log)";
+    internal const string TrimInUseMessage = "The trimmed video is in use. Stop its playback and try again.";
     private const string ManifestName = "asset.json";
     private static readonly string[] MediaNames = { "video.mp4", "video.vp9.mp4", "video.webm" };
     private static readonly Format[] ManagedFormats = { Format.Mp4, Format.Vp9, Format.Webm };
@@ -299,8 +301,8 @@ internal sealed class AssetLibrary
     private static bool IsParentKey(string name) =>
         YouTubeKey.TryDecode(name, out _) || Regex.IsMatch(name, @"\Aurl-[0-9a-f]{32}\z", RegexOptions.CultureInvariant);
 
-    internal PublishResult PublishTrim(VideoSource source, string key, TrimSpec spec, string stage, long originalMs,
-        int duration, string encoder, AssetMetadata fallback)
+    // PublishTrim's rules, checked before encoding so a render that can't be published doesn't run.
+    internal TrimDestination CheckTrimDestination(VideoSource source, string key, TrimSpec spec, bool repair)
     {
         lock (KeyLock(key))
         {
@@ -310,11 +312,51 @@ internal sealed class AssetLibrary
                 TrimRanges.Same(spec.Keep, trim.Spec.Keep);
             if (matching && existing.State == InspectionState.Verified)
             {
+                if (repair)
+                {
+                    // The cache may still say the video is missing; PublishTrim cleared it on this path before.
+                    _cache.TryRemove(key, out _);
+                    return TrimDestination.AlreadyVerified;
+                }
+                // A re-render replaces video.mp4, which fails while it plays.
+                try
+                {
+                    using (new FileStream(Path.Combine(destination, "video.mp4"), FileMode.Open, FileAccess.Read, FileShare.None)) { }
+                }
+                catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+                {
+                    _log.Info($"Trimmed video {key} is in use: {e.Message}");
+                    return TrimDestination.InUse;
+                }
+
+                return TrimDestination.Proceed;
+            }
+
+            if (existing.State == InspectionState.Missing || matching && existing.State == InspectionState.ManifestOnly)
+                return TrimDestination.Proceed;
+            _log.Info($"Trim destination {key}: {existing.State}. {existing.Detail}");
+            return TrimDestination.Refused;
+        }
+    }
+
+    // replace: a re-render of a trim already in the library swaps in the new video (not on the repair path).
+    internal PublishResult PublishTrim(VideoSource source, string key, TrimSpec spec, string stage, long originalMs,
+        int duration, string encoder, AssetMetadata fallback, bool replace = false)
+    {
+        lock (KeyLock(key))
+        {
+            var destination = LibraryPaths.AssetDir(key);
+            var existing = InspectTrim(destination, key);
+            var matching = existing.Asset is { Trim: { } trim } asset && SameSource(asset.Source, source) &&
+                TrimRanges.Same(spec.Keep, trim.Spec.Keep);
+            var verifiedMatch = matching && existing.State == InspectionState.Verified;
+            if (verifiedMatch && !replace)
+            {
                 _cache.TryRemove(key, out _);
                 return PublishResult.AlreadyPresent;
             }
             var manifestOnly = matching && existing.State == InspectionState.ManifestOnly;
-            if (existing.State != InspectionState.Missing && !manifestOnly) return PublishResult.Refused;
+            if (existing.State != InspectionState.Missing && !manifestOnly && !verifiedMatch) return PublishResult.Refused;
 
             var parent = Inspect(source.AssetKey!).Asset;
             var identity = source.Kind == VideoSourceKind.YouTube
@@ -333,6 +375,33 @@ internal sealed class AssetLibrary
             manifest["trim"] = data;
             AtomicFile.WriteAllText(Path.Combine(stage, ManifestName), manifest.ToString(Formatting.Indented));
             if (InspectTrim(stage, key).State != InspectionState.Verified) return PublishResult.Failed;
+            if (verifiedMatch)
+            {
+                try
+                {
+                    File.Replace(Path.Combine(stage, "video.mp4"), Path.Combine(destination, "video.mp4"), null);
+                }
+                catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+                {
+                    // Nothing has changed yet.
+                    _log.Info($"Couldn't replace trimmed video {key}: {e.Message}");
+                    return PublishResult.InUse;
+                }
+
+                try
+                {
+                    File.Replace(Path.Combine(stage, ManifestName), Path.Combine(destination, ManifestName), null);
+                }
+                catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+                {
+                    // Same cuts, so only the encoder note in the old manifest is stale.
+                    _log.Warn($"Replaced trimmed video {key} but kept its old manifest: {e.Message}");
+                }
+
+                _cache.TryRemove(key, out _);
+                BumpUsageRevision();
+                return PublishResult.Replaced;
+            }
             if (manifestOnly)
             {
                 // Restore the video into the surviving folder, then swap in the staged manifest atomically.

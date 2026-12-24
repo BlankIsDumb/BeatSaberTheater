@@ -321,7 +321,7 @@ public class ScreenManager : IInitializable
     {
         _loggingService.Debug("Enabling color blending: " + enable);
         var screenRenderer = ScreenGroups[0].Screen.GetComponent<Renderer>();
-        SetBlendMode(enable ? BlendMode.SoftAdditive : BlendMode.PerfectVisibility, screenRenderer.material);
+        SetBlendMode(enable ? BlendMode.SoftAdditive : BlendMode.PerfectVisibility, screenRenderer.sharedMaterial);
     }
 
     private void SetBlendMode(BlendMode blendMode, Material material)

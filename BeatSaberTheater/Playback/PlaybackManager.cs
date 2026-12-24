@@ -211,6 +211,16 @@ public class PlaybackManager : MonoBehaviour, IDisposable
     [Inject] private readonly ILightManagerFactory _lightManagerFactory = null!;
     [Inject] private readonly LoggingService _loggingService = null!;
     [Inject] private readonly VideoSelectionService _selectionService = null!;
+    [Inject] private readonly TheaterCoroutineStarter _coroutineStarter = null!;
+
+    // Theater's one outstanding preview song load, released 2 s after the preview stops (on the starter, which
+    // StopAllCoroutines here doesn't reach), when the next load replaces it, or when a song starts.
+    private SongAudioLoad? _previewAudioLoad;
+
+    // The learned start delay compensation; the config keeps a copy within 5 ms of it.
+    private int? _startDelayCompensationMs;
+    private int StartDelayCompensationMs => _startDelayCompensationMs ??= _config.StartDelayCompensationMs;
+    private Coroutine? _previewAudioRelease;
 
     // [Inject] private readonly VideoMenuUI _videoMenu = null!;
     [Inject] private readonly ICustomVideoPlayerFactory _videoPlayerFactory = null!;
@@ -260,6 +270,57 @@ public class PlaybackManager : MonoBehaviour, IDisposable
         _displaySettings.Changed -= OnDisplaySettingsChanged;
         _displaySettings.TheaterEnabledChanged -= OnTheaterEnabledChanged;
         if (SongStartWaitPatch.ReadyToStart == IsReadyForSongStart) SongStartWaitPatch.ReadyToStart = null;
+        ReleasePreviewAudio("destroyed");
+    }
+
+    private void HoldPreviewAudio(SongAudioLoad? load)
+    {
+        if (load == null) return;
+        var previous = _previewAudioLoad;
+        _previewAudioLoad = load;
+        if (previous != null) ReleaseAudioLoad(previous, "replaced");
+    }
+
+    private void SchedulePreviewAudioRelease()
+    {
+        StopPreviewAudioRelease();
+        if (_previewAudioLoad == null || _coroutineStarter == null) return;
+        _previewAudioRelease = _coroutineStarter.StartCoroutine(ReleasePreviewAudioLater());
+    }
+
+    private IEnumerator ReleasePreviewAudioLater()
+    {
+        yield return new WaitForSecondsRealtime(2f);
+        _previewAudioRelease = null;
+        ReleasePreviewAudio("preview stopped");
+    }
+
+    private void StopPreviewAudioRelease()
+    {
+        // On a settings restart the starter's GameObject can be destroyed first.
+        if (_previewAudioRelease != null && _coroutineStarter != null) _coroutineStarter.StopCoroutine(_previewAudioRelease);
+        _previewAudioRelease = null;
+    }
+
+    private void ReleasePreviewAudio(string reason)
+    {
+        StopPreviewAudioRelease();
+        var load = _previewAudioLoad;
+        _previewAudioLoad = null;
+        if (load != null) ReleaseAudioLoad(load, reason);
+    }
+
+    private void ReleaseAudioLoad(SongAudioLoad load, string reason)
+    {
+        try
+        {
+            load.Release();
+            _loggingService.Debug($"Released preview audio ({load.Description}, {reason})");
+        }
+        catch (Exception e)
+        {
+            _loggingService.Warn($"Couldn't release preview audio ({load.Description}): {e.Message}");
+        }
     }
 
     private void Update()
@@ -818,6 +879,8 @@ public class PlaybackManager : MonoBehaviour, IDisposable
     public void GameSceneLoaded()
     {
         EndTrimPreview(stopMusic: true, reprepare: false);
+        // The game holds its own reference for the song by now, so the clip isn't destroyed and loaded again.
+        ReleasePreviewAudio("song started");
         CancelResyncAudioPause();
         _brightnessPreviewOpen = false;
         SetBrightnessPreview(false);
@@ -1325,7 +1388,7 @@ public class PlaybackManager : MonoBehaviour, IDisposable
 
     private IEnumerator PlayVideoDelayedCoroutine(bool armStartSync, bool learnable)
     {
-        var compensationMs = _trimPreview == null ? _config.StartDelayCompensationMs : 0;
+        var compensationMs = _trimPreview == null ? StartDelayCompensationMs : 0;
         // The learned start-up delay, in video seconds: Play() is called this much before the video is due
         var compensationVideo = compensationMs / 1000f * TargetVideoSpeed;
         _loggingService.Debug($"Waiting for the song clock before playing video (start delay compensation {compensationMs} ms)");
@@ -1746,10 +1809,12 @@ public class PlaybackManager : MonoBehaviour, IDisposable
             var lead = IsPreviewPlaying ? 0 : _config.VideoLeadMs;
             if (_startSyncLearnable && !IsPreviewPlaying && absoluteErrorMs <= 150)
             {
-                var oldComp = _config.StartDelayCompensationMs;
+                var oldComp = StartDelayCompensationMs;
                 var step = Math.Max(-15, Math.Min(15, (int)Math.Round(-0.5 * meanMs)));
                 var newComp = Math.Max(0, Math.Min(200, oldComp + step));
-                if (newComp != oldComp) _config.StartDelayCompensationMs = newComp;
+                _startDelayCompensationMs = newComp;
+                // Setting the config rewrites its file: only for a change of 5 ms or more from the saved value.
+                if (Math.Abs(newComp - _config.StartDelayCompensationMs) >= 5) _config.StartDelayCompensationMs = newComp;
                 _loggingService.Info(FormattableString.Invariant(
                     $"Start sync: {mode} first frame {_startSyncFirstErrorMs:+0;-0;0} ms from target (lead {lead} ms); start delay compensation {oldComp} -> {newComp} ms"));
             }
@@ -2252,6 +2317,8 @@ public class PlaybackManager : MonoBehaviour, IDisposable
         _trimClockSource = null;
         ClearTrimStill();
         StopPreview(stopMusic);
+        // A session that ended paused or on a still frame skipped StopPreview's own schedule.
+        SchedulePreviewAudioRelease();
         StopAndUnloadVideo();
         if (reprepare && _selectionService.Current is { ResolvedPath: not null } current &&
             _activeScene == Scene.Menu)
@@ -2276,6 +2343,7 @@ public class PlaybackManager : MonoBehaviour, IDisposable
         {
             _loggingService.Debug("Starting preview");
             IsPreviewPlaying = true;
+            StopPreviewAudioRelease();
             var generation = _previewGeneration;
             var video = _videoConfig;
             var selectionGeneration = video.SelectionGeneration;
@@ -2298,15 +2366,27 @@ public class PlaybackManager : MonoBehaviour, IDisposable
             try
             {
                 _loggingService.Debug($"Preview start time: {startTime}, offset: {PlaybackOffset}");
-                var audioClip = await VideoLoader.GetAudioClipForLevel(_currentLevel);
+                var (audioClip, audioLoad) = await VideoLoader.GetAudioClipForLevel(_currentLevel);
                 // Stopped (or stopped and restarted) while the clip loaded: that newer call owns the preview now
                 if (generation != _previewGeneration || !ReferenceEquals(_videoConfig, video) ||
-                    selectionGeneration != video.SelectionGeneration) return;
+                    selectionGeneration != video.SelectionGeneration || this == null)
+                {
+                    if (audioLoad != null) ReleaseAudioLoad(audioLoad, "superseded");
+                    return;
+                }
+
                 // The game returns to the menu music about 2 s before the duration passed here. A trim session has its
                 // own stop time, so it asks for longer and reaches the song's end.
                 if (audioClip != null)
-                    _songPreviewPlayer.CrossfadeTo(audioClip, -5f, startTime,
-                        _currentLevel.songDuration + (_trimPreview != null ? 5f : 0f), null);
+                {
+                    // Handed to the player: the previous load can go now.
+                    try
+                    {
+                        _songPreviewPlayer.CrossfadeTo(audioClip, -5f, startTime,
+                            _currentLevel.songDuration + (_trimPreview != null ? 5f : 0f), null);
+                    }
+                    finally { HoldPreviewAudio(audioLoad); }
+                }
                 else
                 {
                     _loggingService.Error("AudioClip for level failed to load");
@@ -2322,7 +2402,13 @@ public class PlaybackManager : MonoBehaviour, IDisposable
             {
                 _loggingService.Error(e);
                 if (generation == _previewGeneration && ReferenceEquals(_videoConfig, video) &&
-                    selectionGeneration == video.SelectionGeneration) IsPreviewPlaying = false;
+                    selectionGeneration == video.SelectionGeneration)
+                {
+                    IsPreviewPlaying = false;
+                    // The start above cancelled the previous load's release. Only while this call owns the preview:
+                    // a newer one may be playing that load.
+                    SchedulePreviewAudioRelease();
+                }
                 return;
             }
 
@@ -2369,6 +2455,7 @@ public class PlaybackManager : MonoBehaviour, IDisposable
         if (!IsPreviewPlaying) return;
         _loggingService.Debug($"Stopping preview (stop audio source: {stopPreviewMusic}");
         _previewGeneration++;
+        SchedulePreviewAudioRelease();
 
         if (!_whiteTestShown) _videoPlayer.FadeOut();
         StopAllCoroutines();

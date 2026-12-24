@@ -48,13 +48,10 @@ public static class TheaterFileHelpers
         return $"{f:0.00}";
     }
 
-    public static string ReplaceIllegalFilesystemChars(string s)
-    {
-        var regexSearch = new string(Path.GetInvalidFileNameChars()) + ".";
-        var regex = new Regex($"[{Regex.Escape(regexSearch)}]");
-        var result = regex.Replace(s, "_");
-        return result;
-    }
+    private static readonly Regex IllegalFilesystemChars =
+        new($"[{Regex.Escape(new string(Path.GetInvalidFileNameChars()) + ".")}]");
+
+    public static string ReplaceIllegalFilesystemChars(string s) => IllegalFilesystemChars.Replace(s, "_");
 
     public static string ShortenFilename(string path, string s)
     {

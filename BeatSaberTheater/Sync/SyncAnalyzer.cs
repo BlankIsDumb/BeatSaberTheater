@@ -1,5 +1,6 @@
 ﻿using System;
 using System.Diagnostics;
+using System.IO;
 using System.Threading;
 using System.Threading.Tasks;
 
@@ -8,43 +9,120 @@ namespace BeatSaberTheater.Sync;
 internal static class SyncAnalyzer
 {
     public static Task<SyncResult> AnalyzeAsync(
-        string ffmpegPath, string songPath, string videoPath, float playbackSpeed, CancellationToken token)
+        string ffmpegPath, string songPath, string videoPath, float playbackSpeed, CancellationToken token,
+        bool useCache = false)
     {
         return Task.Run(async () =>
         {
-            return (await AnalyzeEnvelopesAsync(ffmpegPath, songPath, videoPath, playbackSpeed, token)
-                .ConfigureAwait(false)).Result;
+            return (await AnalyzeEnvelopesAsync(ffmpegPath, songPath, videoPath, playbackSpeed, token,
+                useCache: useCache).ConfigureAwait(false)).Result;
         }, token);
+    }
+
+    // The last decode's onset envelopes, before the speed resample. They don't depend on speed, so Auto, Align and
+    // Auto sync on the same files skip the two ffmpeg decodes. Read-only: ResampleVideo returns its input at 1.00x.
+    // (No records: the harness builds this file for net472.)
+    private static (string Ffmpeg, string Song, string Video, long SongLength, DateTime SongWritten, long VideoLength,
+        DateTime VideoWritten)? EnvelopeKey(string ffmpeg, string song, string video)
+    {
+        try
+        {
+            var songFile = new FileInfo(song);
+            var videoFile = new FileInfo(video);
+            if (!songFile.Exists || !videoFile.Exists) return null;
+            return (Path.GetFullPath(ffmpeg), songFile.FullName, videoFile.FullName, songFile.Length,
+                songFile.LastWriteTimeUtc, videoFile.Length, videoFile.LastWriteTimeUtc);
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException or
+            NotSupportedException)
+        {
+            return null;
+        }
+    }
+
+    private sealed class EnvelopeEntry
+    {
+        public readonly (string, string, string, long, DateTime, long, DateTime) Key;
+        public readonly float[] Song;
+        public readonly float[] Video;
+        public readonly int SongSamples;
+        public readonly int VideoSamples;
+
+        public EnvelopeEntry((string, string, string, long, DateTime, long, DateTime) key, float[] song, float[] video,
+            int songSamples, int videoSamples)
+        {
+            Key = key;
+            Song = song;
+            Video = video;
+            SongSamples = songSamples;
+            VideoSamples = videoSamples;
+        }
+    }
+
+    private static readonly object EnvelopeLock = new();
+    private static EnvelopeEntry? _envelopes;
+
+    // When the trim editor closes and when the selection changes.
+    public static void ClearEnvelopeCache()
+    {
+        lock (EnvelopeLock) _envelopes = null;
     }
 
     internal static async Task<(SyncResult Result, float[] Song, float[] Video)> AnalyzeEnvelopesAsync(
         string ffmpegPath, string songPath, string videoPath, float playbackSpeed, CancellationToken token,
-        Action<SyncSlice, float[], int>? capture = null)
+        Action<SyncSlice, float[], int>? capture = null, bool useCache = false)
     {
         if (playbackSpeed <= 0 || float.IsNaN(playbackSpeed) || float.IsInfinity(playbackSpeed))
             throw new SyncException("Playback speed must be a finite, positive number.");
 
         var total = Stopwatch.StartNew();
+        var key = useCache ? EnvelopeKey(ffmpegPath, songPath, videoPath) : null;
+        EnvelopeEntry? cached = null;
+        if (key != null)
+            lock (EnvelopeLock)
+                if (_envelopes is { } entry && entry.Key.Equals(key.Value)) cached = entry;
+        if (cached != null)
+            return AnalyzeEnvelopes(cached.Song, cached.Video, cached.SongSamples, cached.VideoSamples, playbackSpeed,
+                0, 0, total, token, capture);
+
         var stage = Stopwatch.StartNew();
         var audio = await Task.WhenAll(
             AudioDecoder.DecodeAsync(ffmpegPath, songPath, token),
             AudioDecoder.DecodeAsync(ffmpegPath, videoPath, token)).ConfigureAwait(false);
-        var result = new SyncResult
-        {
-            SongSeconds = (double)audio[0].Length / SyncSettings.SampleRate,
-            VideoSeconds = (double)audio[1].Length / SyncSettings.SampleRate,
-            PlaybackSpeed = playbackSpeed,
-            DecodeMs = stage.ElapsedMilliseconds
-        };
+        var decodeMs = stage.ElapsedMilliseconds;
 
         token.ThrowIfCancellationRequested();
         stage.Restart();
         var envelopes = await Task.WhenAll(
             Task.Run(() => OnsetEnvelope.Compute(audio[0], token), token),
             Task.Run(() => OnsetEnvelope.Compute(audio[1], token), token)).ConfigureAwait(false);
-        var song = envelopes[0];
-        var video = ResampleVideo(envelopes[1], playbackSpeed, token);
-        result.EnvelopeMs = stage.ElapsedMilliseconds;
+        var envelopeMs = stage.ElapsedMilliseconds;
+        // A cancelled run's owner may already have cleared the cache: don't put its envelopes back.
+        if (key != null)
+            lock (EnvelopeLock)
+                if (!token.IsCancellationRequested)
+                    _envelopes = new EnvelopeEntry(key.Value, envelopes[0], envelopes[1], audio[0].Length, audio[1].Length);
+        return AnalyzeEnvelopes(envelopes[0], envelopes[1], audio[0].Length, audio[1].Length, playbackSpeed, decodeMs,
+            envelopeMs, total, token, capture);
+    }
+
+    // Analysis from raw (not yet resampled) onset envelopes and the decoded sample counts; no decoding.
+    private static (SyncResult Result, float[] Song, float[] Video) AnalyzeEnvelopes(float[] song, float[] rawVideo,
+        int songSamples, int videoSamples, float playbackSpeed, long decodeMs, long envelopeMs, Stopwatch total,
+        CancellationToken token, Action<SyncSlice, float[], int>? capture)
+    {
+        var result = new SyncResult
+        {
+            SongSeconds = (double)songSamples / SyncSettings.SampleRate,
+            VideoSeconds = (double)videoSamples / SyncSettings.SampleRate,
+            PlaybackSpeed = playbackSpeed,
+            DecodeMs = decodeMs
+        };
+
+        token.ThrowIfCancellationRequested();
+        var stage = Stopwatch.StartNew();
+        var video = ResampleVideo(rawVideo, playbackSpeed, token);
+        result.EnvelopeMs = envelopeMs + stage.ElapsedMilliseconds;
 
         token.ThrowIfCancellationRequested();
         stage.Restart();

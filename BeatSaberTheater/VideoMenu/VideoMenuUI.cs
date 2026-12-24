@@ -157,8 +157,8 @@ public partial class VideoMenuUI : IInitializable, IDisposable
 
             RecordOriginalSync(_currentVideo);
             _currentVideo.playbackSpeed = speed;
-            SaveSync();
-            _loggingService.Info($"Playback speed set to {speed:0.00}x");
+            // A drag steps 0.01x at a time: save and log once it stops.
+            _selectionService.RequestSaveSync(true);
             _playbackManager.ApplyPlaybackSpeed();
             UpdateOffsetControls();
         }
@@ -296,6 +296,7 @@ public partial class VideoMenuUI : IInitializable, IDisposable
         _searchService.SearchProgress += SearchProgress;
         _searchService.SearchFinished += SearchFinished;
         _selectionService.Changed += OnSelectionChanged;
+        _selectionService.DeferredSaveFailed += OnDeferredSaveFailed;
         _playbackManager.PlaybackError += SetupLevelDetailView;
         _selectionService.BeforeVideoDelete += RetireForVideoDelete;
         _displaySettings.TheaterEnabledChanged += OnTheaterEnabledChanged;
@@ -313,6 +314,7 @@ public partial class VideoMenuUI : IInitializable, IDisposable
         _gameplaySetup.RemoveTab("Theater");
         _displaySettings.TheaterEnabledChanged -= OnTheaterEnabledChanged;
         _selectionService.Changed -= OnSelectionChanged;
+        _selectionService.DeferredSaveFailed -= OnDeferredSaveFailed;
         _playbackManager.PlaybackError -= SetupLevelDetailView;
         _selectionService.BeforeVideoDelete -= RetireForVideoDelete;
         Events.LevelSelected -= OnLevelSelected;
@@ -806,6 +808,7 @@ public partial class VideoMenuUI : IInitializable, IDisposable
         }
 
         _trimParentChecked = false;
+        if (reason == SelectionChangeReason.Selected) SyncAnalyzer.ClearEnvelopeCache();
         if (!_trimWriting && reason != SelectionChangeReason.JobEnded) CancelTrim("selection changed");
         CancelAutoSync();
         if (_deleteTicket != null) CloseDeleteVideoModal();
@@ -850,11 +853,13 @@ public partial class VideoMenuUI : IInitializable, IDisposable
         _videoMenuActive = true;
         _trimParentChecked = false;
         _playbackManager.StopPreview(false);
+        _selectionService.CheckForExternalChanges();
         SetupVideoDetails();
     }
 
     public void StatusViewerDidDisable(object sender, EventArgs e)
     {
+        _selectionService.FlushPendingSave();
         CancelAutoSync();
         _videoMenuActive = false;
         CancelTrim("tab closed");
@@ -896,12 +901,17 @@ public partial class VideoMenuUI : IInitializable, IDisposable
         _currentVideo.offset += delta;
         if (delta != 0) _playbackManager.ApplyOffset(delta);
         UpdateOffsetControls();
-        if (save) SaveSync();
+        if (save) _selectionService.RequestSaveSync(false);
     }
 
     private void SaveSync()
     {
         if (!_selectionService.SaveSync(out _)) ShowStatusError("Couldn't save sync settings. See the log.");
+    }
+
+    private void OnDeferredSaveFailed(int generation)
+    {
+        if (_currentVideo?.SelectionGeneration == generation) ShowStatusError("Couldn't save sync settings. See the log.");
     }
 
     private void ShowStatusError(string message)
@@ -1355,6 +1365,8 @@ public partial class VideoMenuUI : IInitializable, IDisposable
     [UsedImplicitly]
     private void OnAutoSyncAction()
     {
+        // Flush first: an outside edit found there rebuilds the selection, and the checks must see the result.
+        _selectionService.FlushPendingSave();
         if (_autoSyncCts != null || _currentVideo == null || _currentLevel == null || _autoSyncPopupOpen) return;
 
         var mapPath = _videoLoader.GetMapPath(_currentLevel);
@@ -1389,7 +1401,7 @@ public partial class VideoMenuUI : IInitializable, IDisposable
         try
         {
             var ffmpegPath = Path.Combine(TheaterFileHelpers.TheaterLibsPath, "ffmpeg.exe");
-            var result = await SyncAnalyzer.AnalyzeAsync(ffmpegPath, songPath, videoPath, speed, token);
+            var result = await SyncAnalyzer.AnalyzeAsync(ffmpegPath, songPath, videoPath, speed, token, useCache: true);
             if (token.IsCancellationRequested || _currentVideo != _autoSyncVideo || _currentVideo == null) return;
 
             if (!Mathf.Approximately(_currentVideo.PlaybackSpeed, speed))
@@ -1571,6 +1583,8 @@ public partial class VideoMenuUI : IInitializable, IDisposable
 
     private void TryAutoSync(int i)
     {
+        // A save still queued from an offset change during analysis would write the temporary offset below.
+        _selectionService.FlushPendingSave();
         if (!_autoSyncPopupOpen || _currentVideo == null || _currentVideo != _autoSyncVideo ||
             i >= _autoSyncOffsets.Count) return;
 

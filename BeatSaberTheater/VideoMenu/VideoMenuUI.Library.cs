@@ -52,7 +52,8 @@ public partial class VideoMenuUI
     private bool _libraryFilterUnused;
     private readonly List<LibraryAsset> _libraryRows = new();
     private int _librarySelected = -1;
-    private (string[] Keys, int Generation, bool Unused, int UsageRevision)? _libraryDeleteKeys;
+    // Unused is the filter the confirmation was opened under; Bulk is "Delete all unused" (Unused with no row selected).
+    private (string[] Keys, int Generation, bool Unused, bool Bulk, int UsageRevision)? _libraryDeleteKeys;
     private bool _libraryDeleting;
     private string? _libraryReloadNotice;
     private readonly Dictionary<string, Sprite> _libraryThumbs = new(StringComparer.Ordinal);
@@ -273,7 +274,8 @@ public partial class VideoMenuUI
             if (!_libraryOpen || generation != _libraryGeneration) yield break;
             if (asset.Source.YouTubeId is not { } id || _libraryThumbs.ContainsKey(asset.Key)) continue;
 
-            using var request = UnityWebRequestTexture.GetTexture($"https://i.ytimg.com/vi/{id}/mqdefault.jpg");
+            // Nothing reads the pixels, so the CPU copy can go.
+            using var request = UnityWebRequestTexture.GetTexture($"https://i.ytimg.com/vi/{id}/mqdefault.jpg", nonReadable: true);
             _libraryThumbRequest = request;
             yield return request.SendWebRequest();
             if (ReferenceEquals(_libraryThumbRequest, request)) _libraryThumbRequest = null;
@@ -323,7 +325,8 @@ public partial class VideoMenuUI
         var hasSelection = SelectedLibraryAsset != null;
         var canAct = CanActOnLibrary && snapshot != null;
         _libraryUseButton.interactable = canAct && hasSelection;
-        if (_libraryFilterUnused && snapshot != null)
+        // In Unused, a selected row deletes just that video; with none selected, the button deletes all unused.
+        if (_libraryFilterUnused && snapshot != null && !hasSelection)
         {
             var count = snapshot.UnusedKeys.Count;
             var size = snapshot.Assets.Where(asset => snapshot.UnusedKeys.Contains(asset.Key)).Sum(asset => asset.TotalSize);
@@ -409,7 +412,8 @@ public partial class VideoMenuUI
 
         string[] keys;
         string text;
-        if (_libraryFilterUnused)
+        var bulk = _libraryFilterUnused && SelectedLibraryAsset == null;
+        if (bulk)
         {
             if (!snapshot.Complete || snapshot.UnusedKeys.Count == 0)
             {
@@ -438,7 +442,7 @@ public partial class VideoMenuUI
             text = $"Delete \"{title}\"? {usage} Its files ({LibrarySize(asset.TotalSize)}) are deleted.";
         }
 
-        _libraryDeleteKeys = (keys, _libraryGeneration, _libraryFilterUnused, snapshot.UsageRevision);
+        _libraryDeleteKeys = (keys, _libraryGeneration, _libraryFilterUnused, bulk, snapshot.UsageRevision);
         _libraryDeleteText.text = text;
         _bsmlParserParams.EmitEvent("show-library-delete");
     }
@@ -451,7 +455,7 @@ public partial class VideoMenuUI
         CloseLibraryDeleteModal();
         if (!CanActOnLibrary || _librarySnapshot is not { } snapshot || ticket is not { } capture ||
             capture.Generation != _libraryGeneration || capture.Unused != _libraryFilterUnused ||
-            (capture.Unused && !snapshot.Complete))
+            (capture.Bulk && !snapshot.Complete))
         {
             _loggingService.Info("Refused library delete because its confirmation is no longer current.");
             return;
@@ -459,7 +463,7 @@ public partial class VideoMenuUI
 
         _libraryDeleting = true;
         RefreshLibraryActionButtons();
-        if (capture.Unused)
+        if (capture.Bulk)
             RecheckAndDeleteUnused(capture.Keys, capture.UsageRevision).LogErrors(_loggingService, "Deleting unused videos");
         else
             StartLibraryDelete(capture.Keys, false, snapshot.UnusedKeys, capture.UsageRevision);

@@ -122,6 +122,7 @@ public partial class VideoMenuUI
         internal readonly double SongMs = songMs;
         internal readonly TrimSpec? Existing = existing;
         internal TrimVideo? Video;
+        internal ParentProbe? ParentProbe;
         internal string? SongPath;
         internal TrimPiece[] Pieces = Array.Empty<TrimPiece>();
         internal TrimPiece[] Opening = Array.Empty<TrimPiece>();
@@ -264,8 +265,9 @@ public partial class VideoMenuUI
     [UIAction("on-trim")]
     private void OnTrim()
     {
-        if (_currentVideo is not { } video || _selectionService.CaptureTrimTicket(true) is not { } ticket ||
-            _config.Format != Format.Mp4 || _trimOperation != null || _autoSyncCts != null) return;
+        // The ticket first: its flush can rebuild the selection, and the video must be the one it describes.
+        if (_config.Format != Format.Mp4 || _trimOperation != null || _autoSyncCts != null ||
+            _selectionService.CaptureTrimTicket(true) is not { } ticket || !TicketVideo(ticket, out var video)) return;
         _loggingService.Info($"Open Trim: {video.Source.AssetKey}");
         var parent = _library.TrimParent(video.Source, out var path);
         if (path != null) OpenTrimEditor(ticket, video, path);
@@ -276,6 +278,7 @@ public partial class VideoMenuUI
     private void OnMissingTrimAction(VideoConfig video)
     {
         if (_trimOperation != null || _selectionService.CaptureTrimTicket(true) is not { } ticket ||
+            !TicketVideo(ticket, out var current) || !ReferenceEquals(current, video) ||
             TrimSpec.EffectiveTrim(video) is not { } stored || ticket.Format != Format.Mp4) return;
         var parent = _library.TrimParent(video.Source, out var path);
         if (parent == AssetFolderState.Unverifiable) { TrimMessage(TrimParentBlocked); return; }
@@ -325,6 +328,13 @@ public partial class VideoMenuUI
         }
     }
 
+    // The video shown now, read after the ticket was taken, and only if it's the one the ticket describes.
+    private bool TicketVideo(TrimTicket ticket, out VideoConfig video)
+    {
+        video = _currentVideo!;
+        return _currentVideo != null && _currentVideo.Source.Identity == ticket.Identity;
+    }
+
     private bool TrimContext(TrimTicket ticket) => !_trimDisposed && !_trimInGame && _videoMenuActive &&
         _selectionService.TrimTicketMatches(ticket);
 
@@ -371,7 +381,8 @@ public partial class VideoMenuUI
             await TrimMain(() =>
             {
                 if (!EditorCurrent(editor)) return;
-                editor.Video = probe.Result;
+                editor.ParentProbe = probe.Result;
+                editor.Video = probe.Result.Video;
                 editor.SongPath = song.Result;
                 var opening = editor.Existing == null ? new[] { new TrimPiece(0, editor.Ticket.Offset) }
                     : TrimPlan.FromKeep(editor.Existing.Keep, editor.Ticket.Offset, editor.Ticket.Speed, editor.Video.FrameMs);
@@ -412,6 +423,7 @@ public partial class VideoMenuUI
         _songTrack?.CancelPress();
         editor.Lifetime.Cancel();
         editor.Lifetime.Dispose();
+        SyncAnalyzer.ClearEnvelopeCache();
         _playbackManager.StopTrimPreview(reprepare: !_trimInGame && !_trimDisposed);
         if (_trimHeadRoutine != null) _coroutineStarter.StopCoroutine(_trimHeadRoutine);
         _trimHeadRoutine = null;
@@ -859,7 +871,7 @@ public partial class VideoMenuUI
         try
         {
             var result = await AutoTrim.AnalyzeAsync(TrimFfmpeg.BuiltIn, song, editor.Parent,
-                editor.Ticket.Speed, editor.Lifetime.Token).ConfigureAwait(false);
+                editor.Ticket.Speed, editor.Lifetime.Token, useCache: true).ConfigureAwait(false);
             var alignments = string.Join(", ", result.Alignments.Select(a => $"{a.OffsetMs:F2} ms ({a.Slices} slices)"));
             var cuts = string.Join(", ", result.Cuts.Select(c => $"{c.SongMs:F0} ms, {c.Score:F3}, plateau {c.PlateauMs:F0} ms"));
             var plans = string.Join(", ", result.Plans.Select(p =>
@@ -926,7 +938,7 @@ public partial class VideoMenuUI
         try
         {
             var result = await AutoTrim.AlignCutAsync(TrimFfmpeg.BuiltIn, song, editor.Parent, editor.Ticket.Speed,
-                pieces, index, editor.Lifetime.Token).ConfigureAwait(false);
+                pieces, index, editor.Lifetime.Token, useCache: true).ConfigureAwait(false);
             _loggingService.Info(result.Ok
                 ? FormattableString.Invariant($"Align trim: cut {result.SongStartMs:F0} ms, jump offset {result.OffsetMs:F0} ms, jump score {result.JumpScore:F3}, cut score {result.CutScore:F3}")
                 : FormattableString.Invariant($"Align trim refused: {result.Reason} (jump score {result.JumpScore:F3})"));
@@ -1080,8 +1092,8 @@ public partial class VideoMenuUI
     [UIAction("on-trim-remove")]
     private void OnTrimRemove()
     {
-        if (_trimOperation != null || _currentVideo is not { } video ||
-            _selectionService.CaptureTrimTicket(true) is not { } ticket || TrimSpec.EffectiveTrim(video) == null) return;
+        if (_trimOperation != null || _selectionService.CaptureTrimTicket(true) is not { } ticket ||
+            !TicketVideo(ticket, out var video) || TrimSpec.EffectiveTrim(video) == null) return;
         var parent = _library.TrimParent(video.Source, out _) == AssetFolderState.Verified;
         ShowTrimModal(parent ? "Remove the trim? The map goes back to the full video." :
             "Remove the trim? The map goes back to the full video, which needs downloading again.",
@@ -1118,10 +1130,10 @@ public partial class VideoMenuUI
         // The stored offset is an integer. Plan with that same integer, so the snapped ranges and the config agree.
         var pieces = editor.Pieces.ToArray();
         pieces[0] = new TrimPiece(pieces[0].SongStartMs, Math.Round(pieces[0].OffsetMs, MidpointRounding.AwayFromZero));
-        StartTrimRender(editor.Ticket, video, editor.Parent, editor.Targets, pieces, null);
+        StartTrimRender(editor.Ticket, video, editor.Parent, editor.Targets, pieces, null, editor.ParentProbe);
     }
     private void StartTrimRender(TrimTicket ticket, VideoConfig video, string path, TrimTarget[] targets,
-        TrimPiece[]? pieces, TrimSpec? stored)
+        TrimPiece[]? pieces, TrimSpec? stored, ParentProbe? parentProbe = null)
     {
         if (_trimOperation != null || !TrimContext(ticket)) return;
         _loggingService.Info(stored == null ? "Confirm trim" : "Repair trim");
@@ -1131,7 +1143,7 @@ public partial class VideoMenuUI
         _trimOperation = operation;
         if (_trimEditor != null) RefreshTrimEditor(_trimEditor);
         ShowTrimModal("Rendering trimmed video... 0%", null, null, "Cancel", () => CancelRender(operation));
-        RenderTrim(ticket, video, path, targets, pieces, stored, operation).LogErrors(_loggingService, "Trim render");
+        RenderTrim(ticket, video, path, targets, pieces, stored, operation, parentProbe).LogErrors(_loggingService, "Trim render");
     }
 
     private static void CancelRender(RenderOperation operation)
@@ -1142,7 +1154,7 @@ public partial class VideoMenuUI
     }
 
     private async Task RenderTrim(TrimTicket ticket, VideoConfig video, string path, TrimTarget[] targets,
-        TrimPiece[]? pieces, TrimSpec? stored, RenderOperation operation)
+        TrimPiece[]? pieces, TrimSpec? stored, RenderOperation operation, ParentProbe? parentProbe)
     {
         var token = operation.Cancellation.Token;
         var source = video.Source;
@@ -1161,7 +1173,7 @@ public partial class VideoMenuUI
                 StartTrimProgress(() => $"Rendering trimmed video... {operation.Progress.Fraction:P0}");
                 operation.Rendering = true;
                 render = _trimRenderer.RenderAsync(source, metadata, path, targets, pieces, stored,
-                    _trimEditor?.SongMs ?? 0, operation.Progress, ticket.Speed, Commit, token);
+                    _trimEditor?.SongMs ?? 0, operation.Progress, ticket.Speed, Commit, token, parentProbe);
             }).ConfigureAwait(false);
             var notice = await render!.ConfigureAwait(false);
             if (notice == null) await Task.Delay(1000).ConfigureAwait(false);

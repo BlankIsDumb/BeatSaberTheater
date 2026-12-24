@@ -89,8 +89,8 @@ internal sealed partial class VideoSelectionService : IInitializable, IDisposabl
 
     public void Initialize()
     {
-        VideoLoader.WatcherShutdownRequested += DisposeWatchers;
         Events.DifficultySelected += SetDifficulty;
+        SubscribeChangeChecks();
         _registry.JobUpdated += OnJobUpdated;
         _registry.JobEnded += OnJobEnded;
     }
@@ -98,17 +98,19 @@ internal sealed partial class VideoSelectionService : IInitializable, IDisposabl
     public void Dispose()
     {
         _disposed = true;
-        VideoLoader.WatcherShutdownRequested -= DisposeWatchers;
+        FlushPendingSave();
+        CancelPendingSave();
         Events.DifficultySelected -= SetDifficulty;
+        UnsubscribeChangeChecks();
         _registry.JobUpdated -= OnJobUpdated;
         _registry.JobEnded -= OnJobEnded;
-        DisposeWatchers();
     }
 
     public void SelectLevel(BeatmapLevel? rawLevel) => SelectLevel(rawLevel, false);
 
     private void SelectLevel(BeatmapLevel? rawLevel, bool force)
     {
+        FlushPendingSave();
         var level = rawLevel;
         BeatmapLevel? wrapper = null;
         if (InstalledMods.BeatSaberPlaylistsLib)
@@ -131,6 +133,7 @@ internal sealed partial class VideoSelectionService : IInitializable, IDisposabl
 
     public void SelectEditor(string originalPath)
     {
+        FlushPendingSave();
         _rawLevel = null;
         _playlistWrapper = null;
         _difficulty = null;
@@ -141,13 +144,14 @@ internal sealed partial class VideoSelectionService : IInitializable, IDisposabl
 
     public void Reselect()
     {
+        FlushPendingSave();
         if (_editorDir != null) SelectEditor(_editorDir);
         else SelectLevel(_rawLevel, true);
     }
 
     private void ResetSelection()
     {
-        DisposeWatchers();
+        _writeRecords.Clear();
         _mapDir = null;
         _authoring = false;
         _primaryDir = _fallbackDir = _bindingDir = null;
@@ -164,12 +168,13 @@ internal sealed partial class VideoSelectionService : IInitializable, IDisposabl
         }
 
         Rebuild(SelectionChangeReason.Selected);
-        ArmWatchers();
     }
 
     private void Rebuild(SelectionChangeReason reason, bool notify = true)
     {
         Generation++;
+        // Before BuildEffective reads the files, so an edit that lands during the read is seen next time.
+        TakeWatchedStamps();
         // BuildEffective can publish the off config only after the old Current has been cleared.
         Current = TurnedOff = null;
         if (_config.TheaterActive) Current = BuildEffective();
@@ -235,7 +240,8 @@ internal sealed partial class VideoSelectionService : IInitializable, IDisposabl
         if (Current is not { IsOverlayBacked: true } video || video.Source.Identity is not { } identity ||
             _bindingDir == null)
             return Refuse("Off for this map", "This map has no video that can be turned off.", out error);
-        if (_debounce != null) return Refuse("Off for this map", SelectionChangedNote, out error);
+        if (ChangedOutside("Off for this map", out error)) return false;
+        FlushPendingSave();
 
         try
         {
@@ -264,7 +270,8 @@ internal sealed partial class VideoSelectionService : IInitializable, IDisposabl
     {
         if (Current != null || TurnedOff is not { } video || _bindingDir == null)
             return Refuse("Turn back on", "This map's video isn't turned off.", out error);
-        if (_debounce != null) return Refuse("Turn back on", SelectionChangedNote, out error);
+        if (ChangedOutside("Turn back on", out error)) return false;
+        FlushPendingSave();
         if (IsLinkedBindingFolder(_bindingDir))
             return Refuse("Turn back on", $"Binding folder is a link, not written: {_bindingDir}", out error);
 
@@ -282,7 +289,7 @@ internal sealed partial class VideoSelectionService : IInitializable, IDisposabl
             if (overlay.offOnly)
             {
                 File.Delete(path);
-                _writtenHashes[Path.GetFullPath(path)] = null;
+                ForgetWrite(path);
             }
             else
             {
@@ -292,7 +299,6 @@ internal sealed partial class VideoSelectionService : IInitializable, IDisposabl
 
             // Removing the primary folder's last binding can expose the fallback binding.
             _bindingDir = LibraryPaths.ChooseBindingDir(_primaryDir!, _fallbackDir!);
-            ArmWatchers();
             _log.Info($"Turn back on: {video.LevelId}");
             Rebuild(SelectionChangeReason.TurnedOn);
             error = null;
@@ -326,6 +332,7 @@ internal sealed partial class VideoSelectionService : IInitializable, IDisposabl
 
     public VideoConfig? EnsureGameplaySelection(BeatmapLevel level, BeatmapKey key)
     {
+        FlushPendingSave();
         // Editor playtests use the explicit working folder and do not have a menu BeatmapLevel selection.
         if (_editorDir != null && TheaterFileHelpers.IsInEditor()) return Current;
         if (CurrentLevel?.levelID != level.levelID) SelectLevel(level, true);
@@ -344,15 +351,7 @@ internal sealed partial class VideoSelectionService : IInitializable, IDisposabl
 
     public void OnFormatChanged()
     {
-        if (_debounce != null)
-        {
-            _coroutines.StopCoroutine(_debounce);
-            _debounce = null;
-            _changedPaths.Clear();
-            Rebuild(SelectionChangeReason.FormatChanged);
-            return;
-        }
-
+        FlushPendingSave();
         Generation++;
         if (Current is { } video)
         {
@@ -367,6 +366,9 @@ internal sealed partial class VideoSelectionService : IInitializable, IDisposabl
 
     internal TrimTicket? CaptureTrimTicket(bool withFileHash)
     {
+        // A save after the ticket would change the file and get the commit refused. Flush first: an outside edit found
+        // here rebuilds the selection, and the ticket must describe the result.
+        if (withFileHash) FlushPendingSave();
         if (_disposed || CurrentLevel == null || Current is not { Source.Identity: { } identity } video)
             return null;
         var path = video.IsOverlayBacked && _bindingDir != null
@@ -385,7 +387,7 @@ internal sealed partial class VideoSelectionService : IInitializable, IDisposabl
             video.Kind, path, video.offset, video.PlaybackSpeed, hash);
     }
 
-    // The bytes the ticket was taken against. A rewrite the watcher hasn't reported yet still changes them.
+    // The bytes the ticket was taken against. An outside rewrite not yet noticed still changes them.
     private static string? TrimFileHash(string path)
     {
         try { return AtomicFile.Sha256Hex(File.ReadAllBytes(path)); }
@@ -394,7 +396,7 @@ internal sealed partial class VideoSelectionService : IInitializable, IDisposabl
 
     // No file I/O: the modal polls call this.
     internal bool TrimTicketMatches(TrimTicket ticket) =>
-        _debounce == null && CaptureTrimTicket(false) == ticket with { FileHash = null };
+        CaptureTrimTicket(false) == ticket with { FileHash = null };
 
     internal bool ApplyTrim(TrimTicket t, TrimSpec spec, int offsetMs, out string? error) =>
         WriteTrim(t, spec, offsetMs, out error);
@@ -468,6 +470,7 @@ internal sealed partial class VideoSelectionService : IInitializable, IDisposabl
 
     internal void RefreshTrimRepair(string key)
     {
+        FlushPendingSave();
         if (TrimSpec.EffectiveAssetKey(Current) == key) Rebuild(SelectionChangeReason.Trimmed);
     }
 
@@ -497,6 +500,12 @@ internal sealed partial class VideoSelectionService : IInitializable, IDisposabl
     }
 
     public bool SaveSync(out string? error)
+    {
+        CancelPendingSave();
+        return SaveSyncNow(out error);
+    }
+
+    private bool SaveSyncNow(out string? error)
     {
         error = null;
         if (Current is not { } video) return false;
@@ -571,6 +580,7 @@ internal sealed partial class VideoSelectionService : IInitializable, IDisposabl
 
     private bool SaveChoice(VideoConfig chosen, SelectionChangeReason reason, out string? error)
     {
+        FlushPendingSave();
         chosen.Source = VideoSource.Parse(chosen, null, LocalBase.Binding);
         var key = TrimSpec.EffectiveAssetKey(chosen);
         if (key != null && TrimSpec.EffectiveAssetKey(Current) == key)
@@ -657,7 +667,8 @@ internal sealed partial class VideoSelectionService : IInitializable, IDisposabl
     private bool ReturnToOwnVideo(string identity, bool ownTrim, SelectionChangeReason reason, out string? error)
     {
         const string failedNote = "Couldn't save your video choice. See the log.";
-        if (_debounce != null) return Refuse("video choice", SelectionChangedNote, out error);
+        if (ChangedOutside("video choice", out error)) return false;
+        FlushPendingSave();
         if (IsLinkedBindingFolder(_bindingDir!))
             return Refuse("video choice", $"Binding folder is a link, not written: {_bindingDir}", out error);
 
@@ -694,7 +705,7 @@ internal sealed partial class VideoSelectionService : IInitializable, IDisposabl
                 if (overlay.offOnly)
                 {
                     File.Delete(path);
-                    _writtenHashes[Path.GetFullPath(path)] = null;
+                    ForgetWrite(path);
                 }
                 else
                 {
@@ -713,7 +724,6 @@ internal sealed partial class VideoSelectionService : IInitializable, IDisposabl
 
         // Removing the primary folder's last binding can expose the fallback binding.
         _bindingDir = LibraryPaths.ChooseBindingDir(_primaryDir!, _fallbackDir!);
-        ArmWatchers();
         if (CurrentLevel is { } level) VideoLoader.SetIndexed(level.levelID, true);
         _log.Info($"Video choice for {CurrentLevel?.levelID} is the map's own video ({identity}); returning to it " +
                   $"({failures.Count} failures)");
@@ -800,7 +810,6 @@ internal sealed partial class VideoSelectionService : IInitializable, IDisposabl
         if (IsLinkedBindingFolder(dir))
             throw new IOException($"Binding folder is a link, not written: {dir}");
         WriteTracked(path, text);
-        ArmWatchers();
     }
 
     private static bool IsLinkedBindingFolder(string dir)
@@ -833,6 +842,9 @@ internal sealed partial class VideoSelectionService : IInitializable, IDisposabl
             _log.Info("Refused Trash because the selection is not a user config.");
             return false;
         }
+
+        if (ChangedOutside("Trash", out error)) return false;
+        FlushPendingSave();
 
         var failures = new List<string>();
         DeleteUserConfigs(video, failures);
@@ -875,7 +887,7 @@ internal sealed partial class VideoSelectionService : IInitializable, IDisposabl
             try
             {
                 File.Delete(path);
-                _writtenHashes[Path.GetFullPath(path)] = null;
+                ForgetWrite(path);
             }
             catch (DirectoryNotFoundException) { }
             catch (Exception e)
@@ -911,6 +923,9 @@ internal sealed partial class VideoSelectionService : IInitializable, IDisposabl
             return false;
         }
 
+        if (ChangedOutside("WIP Trash", out error)) return false;
+        FlushPendingSave();
+
         var failures = new List<string>();
         foreach (var name in new[] { VideoLoader.LEGACY_CONFIG_FILENAME, VideoLoader.CONFIG_FILENAME })
         {
@@ -919,7 +934,7 @@ internal sealed partial class VideoSelectionService : IInitializable, IDisposabl
             {
                 if (!File.Exists(path)) continue;
                 File.Delete(path);
-                _writtenHashes[Path.GetFullPath(path)] = null;
+                ForgetWrite(path);
             }
             catch (Exception e)
             {
@@ -949,12 +964,15 @@ internal sealed partial class VideoSelectionService : IInitializable, IDisposabl
             return false;
         }
 
-        if (_debounce != null)
+        if (StampsChanged())
         {
-            _log.Info("Refused Delete Video because a config change is pending.");
+            _log.Info("Refused Delete Video because the config changed outside the game.");
+            HandleExternalChange(CancelPendingSave());
             note = SelectionChangedNote;
             return false;
         }
+
+        FlushPendingSave();
 
         var video = Current;
         var resolution = video == null ? null : MediaResolver.Resolve(video, _config.Format, _library, _registry);
@@ -1030,12 +1048,15 @@ internal sealed partial class VideoSelectionService : IInitializable, IDisposabl
 
     internal void RefreshAfterImport()
     {
-        if (!_disposed) Rebuild(SelectionChangeReason.VideoDeleted);
+        if (_disposed) return;
+        FlushPendingSave();
+        Rebuild(SelectionChangeReason.VideoDeleted);
     }
 
     internal void DeleteLibraryAssets(IReadOnlyList<string> keys, bool requireUnused, ISet<string>? unusedKeys,
         int usageRevision, Action<int, IReadOnlyList<string>> done)
     {
+        FlushPendingSave();
         const LibraryMutationGate.Kind deletion = LibraryMutationGate.Kind.LibraryDelete;
         if (!LibraryMutationGate.TryEnter(deletion))
         {

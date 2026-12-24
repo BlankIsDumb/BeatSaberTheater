@@ -42,7 +42,7 @@ public class YtDlpUpdateService : IInitializable
 
             return await Task.Run(() =>
             {
-                var process = new Process
+                using var process = new Process
                 {
                     StartInfo = new ProcessStartInfo
                     {
@@ -66,18 +66,19 @@ public class YtDlpUpdateService : IInitializable
         }
     }
 
-    private async Task<string?> GetLatestVersion()
+    // The latest release's JSON, which also lists the download. Null on failure.
+    private async Task<JObject?> GetLatestRelease()
     {
         try
         {
-            var request = UnityWebRequest.Get("https://api.github.com/repos/yt-dlp/yt-dlp/releases/latest");
+            using var request = UnityWebRequest.Get("https://api.github.com/repos/yt-dlp/yt-dlp/releases/latest");
             request.SetRequestHeader("User-Agent", "BeatSaberTheater");
             var operation = request.SendWebRequest();
             while (!operation.isDone) await Task.Yield();
             if (request.result != UnityWebRequest.Result.Success)
                 throw new Exception(request.error);
             var json = JObject.Parse(request.downloadHandler.text);
-            return json["tag_name"]?.ToString();
+            return json["tag_name"] == null ? null : json;
         }
         catch (Exception ex)
         {
@@ -86,17 +87,8 @@ public class YtDlpUpdateService : IInitializable
         }
     }
 
-    private async Task<bool> CheckForUpdate()
+    private bool CheckForUpdate(string? current, string latest)
     {
-        _loggingService.Info("Checking if yt-dlp.exe needs to be updated");
-        var current = await GetCurrentVersion();
-        var latest = await GetLatestVersion();
-
-        _loggingService.Info($"Resolved yt-dlp versions: Current ({current}), latest ({latest})");
-        if (latest == null)
-        {
-            return false;
-        }
 
         try
         {
@@ -123,56 +115,69 @@ public class YtDlpUpdateService : IInitializable
         }
     }
 
-    private async Task DownloadLatest()
+    // Returns whether a new yt-dlp.exe was installed.
+    private async Task<bool> DownloadLatest(JObject release)
     {
+        var replacement = TheaterYtDlpPath + ".new";
         try
         {
             _loggingService.Info("Downloading latest yt-dlp.exe");
 
-            var request = UnityWebRequest.Get("https://api.github.com/repos/yt-dlp/yt-dlp/releases/latest");
-            request.SetRequestHeader("User-Agent", "BeatSaberTheater");
-            var operation = request.SendWebRequest();
-            while (!operation.isDone) await Task.Yield();
-            if (request.result != UnityWebRequest.Result.Success)
-            {
-                _loggingService.Error($"Could not retrieve latest yt-dlp release from GitHub. Reason: {request.error}");
-                throw new Exception(request.error);
-            }
-            var json = JObject.Parse(request.downloadHandler.text);
-            var assets = json["assets"] as JArray;
+            var assets = release["assets"] as JArray;
             var exeAsset = assets?.FirstOrDefault(a => a["name"]?.ToString() == "yt-dlp.exe");
             if (exeAsset == null)
             {
                 _loggingService.Error($"Could not find yt-dlp.exe in release file manifest from retrieved latest GitHub version");
-                return;
+                return false;
             }
 
             var downloadUrl = exeAsset["browser_download_url"]?.ToString();
             if (downloadUrl == null)
             {
                 _loggingService.Error($"Could not find download URL for latest yt-dlp.exe version from GitHub");
-                return;
+                return false;
             }
 
             var dir = Path.GetDirectoryName(TheaterYtDlpPath);
             if (!Directory.Exists(dir)) Directory.CreateDirectory(dir);
 
             _loggingService.Info($"Downloading yt-dlp from URL: '{downloadUrl}'");
-            var downloadRequest = UnityWebRequest.Get(downloadUrl);
-            downloadRequest.downloadHandler = new DownloadHandlerFile(TheaterYtDlpPath);
-            var downloadOperation = downloadRequest.SendWebRequest();
-            while (!downloadOperation.isDone) await Task.Yield();
-            if (downloadRequest.result != UnityWebRequest.Result.Success)
+            using (var downloadRequest = UnityWebRequest.Get(downloadUrl))
             {
-                _loggingService.Error($"Could not download yt-dlp.exe. Reason: {downloadRequest.error}");
-                throw new Exception(downloadRequest.error);
+                downloadRequest.downloadHandler = new DownloadHandlerFile(replacement);
+                var downloadOperation = downloadRequest.SendWebRequest();
+                while (!downloadOperation.isDone) await Task.Yield();
+                if (downloadRequest.result != UnityWebRequest.Result.Success)
+                {
+                    _loggingService.Error($"Could not download yt-dlp.exe. Reason: {downloadRequest.error}");
+                    throw new Exception(downloadRequest.error);
+                }
+            }
+
+            // Swap it in as AtomicFile does. An antivirus can hold the old exe: then keep it.
+            try
+            {
+                if (File.Exists(TheaterYtDlpPath)) File.Replace(replacement, TheaterYtDlpPath, null);
+                else File.Move(replacement, TheaterYtDlpPath);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                _loggingService.Warn($"Could not replace yt-dlp.exe, keeping the old one: {ex.Message}");
+                return false;
             }
 
             _loggingService.Info("Downloaded latest yt-dlp.exe");
+            return true;
         }
         catch (Exception ex)
         {
             _loggingService.Error($"Error downloading yt-dlp: {ex}");
+            return false;
+        }
+        finally
+        {
+            try { if (File.Exists(replacement)) File.Delete(replacement); }
+            catch (Exception ex) { _loggingService.Warn($"Could not delete '{replacement}': {ex.Message}"); }
         }
     }
 
@@ -280,65 +285,103 @@ public class YtDlpUpdateService : IInitializable
         }
     }
 
+    // Once per game process: a settings restart's new instance awaits the running or finished check. A failed
+    // check is cleared, so the next settings restart retries it.
+    private static Task<bool>? _startupCheck;
+
     public void Initialize()
     {
-        // Start non-blocking update check
-        StartUpdateCheck();
+        // Started on the main thread: the check's UnityWebRequests resume here.
+        var check = _startupCheck;
+        if (check == null) _startupCheck = check = RunStartupCheck();
+        ObserveStartupCheck(check);
     }
 
-    private async void StartUpdateCheck()
+    private async void ObserveStartupCheck(Task<bool> check)
+    {
+        bool succeeded;
+        try { succeeded = await check; }
+        catch (Exception ex)
+        {
+            _loggingService.Error($"Error during update check: {ex}");
+            succeeded = false;
+        }
+
+        if (succeeded || !ReferenceEquals(_startupCheck, check)) return;
+        _startupCheck = null;
+        _loggingService.Info("Update check failed; it runs again at the next settings restart");
+    }
+
+    private async Task<bool> RunStartupCheck()
     {
         try
         {
-            EnsureFfmpegPresent();
             var own = Path.Combine(TheaterFileHelpers.TheaterLibsPath, "ffmpeg.exe");
             var source = Path.Combine(UnityGame.LibraryPath, "ffmpeg.exe");
-            await Task.Run(() => RefreshFfmpeg(own, source));
-            var tasks = new List<Task> { CheckAndDownloadDeno() };
-            if (await CheckForUpdate())
+            await Task.Run(() =>
+            {
+                EnsureFfmpegPresent();
+                RefreshFfmpeg(own, source);
+            });
+            var deno = CheckAndDownloadDeno();
+            _loggingService.Info("Checking if yt-dlp.exe needs to be updated");
+            var current = await GetCurrentVersion();
+            var release = await GetLatestRelease();
+            var latest = release?["tag_name"]?.ToString();
+            _loggingService.Info($"Resolved yt-dlp versions: Current ({current}), latest ({latest})");
+            var succeeded = latest != null;
+            if (latest != null && CheckForUpdate(current, latest))
             {
                 _loggingService.Info("Update check returned true - downloading latest yt-dlp.exe");
-                tasks.Add(DownloadLatest());
+                succeeded = await DownloadLatest(release!);
             }
             else
             {
                 _loggingService.Info("Update check returned false - not downloading new yt-dlp.exe");
             }
-            await Task.WhenAll(tasks);
 
+            succeeded &= await deno;
             _loggingService.Info("Update check completed");
+            return succeeded;
         }
         catch (Exception ex)
         {
             _loggingService.Error($"Error during update check: {ex}");
+            return false;
         }
     }
 
-    private async Task CheckAndDownloadDeno()
+    // Returns false only when Deno was needed and couldn't be installed.
+    private async Task<bool> CheckAndDownloadDeno()
     {
         _loggingService.Info("Starting Deno update");
         string denoPath = Path.Combine(TheaterFileHelpers.TheaterLibsPath, "deno.exe");
         if (File.Exists(denoPath))
         {
             _loggingService.Info($"Deno is already present. Not updating. Found at location: {denoPath}");
-            return;
+            return true;
         }
 
         _loggingService.Info("Deno was not found in library path. Downloading latest release from GitHub");
+        var tempZip = Path.Combine(Path.GetTempPath(), "theater-deno-" + Guid.NewGuid().ToString("N") + ".zip");
         try
         {
-            var request = UnityWebRequest.Get("https://api.github.com/repos/denoland/deno/releases/latest");
-            request.SetRequestHeader("User-Agent", "BeatSaberTheater");
-            var operation = request.SendWebRequest();
-            while (!operation.isDone) await Task.Yield();
-            if (request.result != UnityWebRequest.Result.Success)
+            JObject json;
+            using (var request = UnityWebRequest.Get("https://api.github.com/repos/denoland/deno/releases/latest"))
             {
-                _loggingService.Error($"Could not retrieve Deno releases! Reason: {request.error}");
-                throw new Exception(request.error);
+                request.SetRequestHeader("User-Agent", "BeatSaberTheater");
+                var operation = request.SendWebRequest();
+                while (!operation.isDone) await Task.Yield();
+                if (request.result != UnityWebRequest.Result.Success)
+                {
+                    _loggingService.Error($"Could not retrieve Deno releases! Reason: {request.error}");
+                    throw new Exception(request.error);
+                }
+
+                _loggingService.Info("Retrieved Deno release page");
+                json = JObject.Parse(request.downloadHandler.text);
             }
 
-            _loggingService.Info("Retrieved Deno release page");
-            var json = JObject.Parse(request.downloadHandler.text);
             var assets = json["assets"] as JArray;
             var denoExpectedFileName = "deno-x86_64-pc-windows-msvc.zip";
             var zipAsset = assets?.FirstOrDefault(a =>
@@ -348,27 +391,28 @@ public class YtDlpUpdateService : IInitializable
             if (zipAsset == null)
             {
                 _loggingService.Error($"Unable to update Deno: Could not find expected zip file in latest release. Looked for: {denoExpectedFileName}");
-                return;
+                return false;
             }
 
             var downloadUrl = zipAsset["browser_download_url"]?.ToString();
             if (downloadUrl == null)
             {
                 _loggingService.Error("Could not find download URL for Deno");
-                return;
+                return false;
             }
 
             // Download zip to temp
-            string tempZip = Path.GetTempFileName() + ".zip";
             _loggingService.Info($"Downloading Deno from URL '{downloadUrl}' to temporary zip file: '{tempZip}'");
-            var downloadRequest = UnityWebRequest.Get(downloadUrl);
-            downloadRequest.downloadHandler = new DownloadHandlerFile(tempZip);
-            var downloadOperation = downloadRequest.SendWebRequest();
-            while (!downloadOperation.isDone) await Task.Yield();
-            if (downloadRequest.result != UnityWebRequest.Result.Success)
+            using (var downloadRequest = UnityWebRequest.Get(downloadUrl))
             {
-                _loggingService.Error($"Could not download latest Deno release! Reason: {downloadRequest.error}");
-                throw new Exception(downloadRequest.error);
+                downloadRequest.downloadHandler = new DownloadHandlerFile(tempZip);
+                var downloadOperation = downloadRequest.SendWebRequest();
+                while (!downloadOperation.isDone) await Task.Yield();
+                if (downloadRequest.result != UnityWebRequest.Result.Success)
+                {
+                    _loggingService.Error($"Could not download latest Deno release! Reason: {downloadRequest.error}");
+                    throw new Exception(downloadRequest.error);
+                }
             }
 
             // Extract deno.exe
@@ -380,21 +424,30 @@ public class YtDlpUpdateService : IInitializable
                     if (!Directory.Exists(TheaterFileHelpers.TheaterLibsPath)) Directory.CreateDirectory(TheaterFileHelpers.TheaterLibsPath);
                     denoEntry.ExtractToFile(denoPath, true);
                     _loggingService.Info("Downloaded and extracted deno.exe");
+                    return true;
                 }
-                else
-                {
-                    var fileListing = archive.Entries.Select(x => x.Name).ToList();
-                    _loggingService.Error($"Extracted archive did not contain deno.exe! Contained files: {string.Join(", ", fileListing)}");
-                }
-            }
 
-            // Clean up temp zip
-            _loggingService.Info($"Removing temporary downloaded zip file: '{tempZip}'");
-            File.Delete(tempZip);
+                var fileListing = archive.Entries.Select(x => x.Name).ToList();
+                _loggingService.Error($"Extracted archive did not contain deno.exe! Contained files: {string.Join(", ", fileListing)}");
+                return false;
+            }
         }
         catch (Exception ex)
         {
             _loggingService.Error($"Error downloading deno: {ex}");
+            return false;
+        }
+        finally
+        {
+            try
+            {
+                if (File.Exists(tempZip))
+                {
+                    _loggingService.Info($"Removing temporary downloaded zip file: '{tempZip}'");
+                    File.Delete(tempZip);
+                }
+            }
+            catch (Exception ex) { _loggingService.Warn($"Could not delete '{tempZip}': {ex.Message}"); }
         }
     }
 }

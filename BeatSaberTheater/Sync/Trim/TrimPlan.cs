@@ -102,12 +102,15 @@ internal static class TrimPlan
     // The caller supplies its own process lifetime management. Probing and rendering share argument generation.
     internal delegate Task<string> Run(string args, CancellationToken token);
 
+    // Optional, for passes with one stderr line per frame: hands each line over instead of buffering the whole log.
+    internal delegate Task RunLines(string args, Action<string> stderrLine, CancellationToken token);
+
     private static readonly Regex Frame = new(@"Parsed_showinfo[^\r\n]*?\bn:\s*\d+\s+pts:\s*(-?\d+)");
     private static readonly Regex TimeBase = new(@"config in time_base:\s*(\d+)/(\d+), frame_rate:\s*(\d+)/(\d+)");
     private static string VideoProbe(string input, string limit) =>
         $"-hide_banner -nostdin -copyts {input} -map 0:v:0 -an -vf showinfo=checksum=0 {limit} -fps_mode passthrough -f null -";
 
-    public static async Task<TrimVideo> Probe(Run run, string path, CancellationToken token)
+    public static async Task<TrimVideo> Probe(Run run, string path, CancellationToken token, RunLines? runLines = null)
     {
         var input = "-i " + Quote(path);
         var head = await run(VideoProbe(input, "-frames:v 8"), token).ConfigureAwait(false);
@@ -140,7 +143,9 @@ internal static class TrimPlan
         {
             // An empty sample table (fragmented MP4) can't rule out cadence changes between
             // windows. Check its full decoded timestamp sequence before offering the editor.
-            var frames = FrameTimes(await run(VideoProbe(input, ""), token).ConfigureAwait(false), video);
+            var frames = runLines == null
+                ? FrameTimes(await run(VideoProbe(input, ""), token).ConfigureAwait(false), video)
+                : FrameTimes(await FramePtsByLine(runLines, VideoProbe(input, ""), null, token).ConfigureAwait(false), video);
             if (frames.Length == 0) throw new SyncException(Unsupported);
         }
         if (video.SampleRate > 0)
@@ -277,11 +282,45 @@ internal static class TrimPlan
         }
     }
 
-    private static double[] FrameTimes(string log, TrimVideo video, bool opening = false)
+    // The integer PTS of each showinfo frame line. The string and line paths share this parsing.
+    private static List<double> FramePts(string log) =>
+        Frame.Matches(log).Cast<Match>().Select(match => Number(match.Groups[1].Value)).ToList();
+
+    private static void AddFramePts(string line, List<double> pts)
+    {
+        var match = Frame.Match(line);
+        if (match.Success) pts.Add(Number(match.Groups[1].Value));
+    }
+
+    // timeBase receives the first time-base match, which comes before the frame lines.
+    private static async Task<List<double>> FramePtsByLine(RunLines runLines, string args, Action<Match>? timeBase,
+        CancellationToken token)
+    {
+        var pts = new List<double>();
+        var basisFound = timeBase == null;
+        await runLines(args, line =>
+        {
+            if (!basisFound)
+            {
+                var basis = TimeBase.Match(line);
+                if (basis.Success)
+                {
+                    basisFound = true;
+                    timeBase!(basis);
+                }
+            }
+            AddFramePts(line, pts);
+        }, token).ConfigureAwait(false);
+        return pts;
+    }
+
+    private static double[] FrameTimes(string log, TrimVideo video, bool opening = false) =>
+        FrameTimes(FramePts(log), video, opening);
+
+    private static double[] FrameTimes(List<double> pts, TrimVideo video, bool opening = false)
     {
         // pts_time is printed with only six significant digits. Parse integer PTS in the decoded filter timebase.
-        var frames = Frame.Matches(log).Cast<Match>().Select(match =>
-            Number(match.Groups[1].Value) * video.TickMs - video.ContainerStartMs).ToArray();
+        var frames = pts.Select(value => value * video.TickMs - video.ContainerStartMs).ToArray();
         if (frames.Length == 0) return frames;
         var origin = opening ? frames[0] : video.FirstMs;
         for (var i = 0; i < frames.Length; i++)
@@ -454,13 +493,27 @@ internal static class TrimPlan
         $"-hide_banner -v error -nostdin -f lavfi -i testsrc2=size=1280x720:rate=30 -frames:v 1 {EncoderArgs(name, 0)} -f null -";
 
     public static async Task<(int Count, double DurationMs, double[] Joins)> Verify(Run run, string output,
-        TrimRenderPlan plan, TrimVideo video, CancellationToken token)
+        TrimRenderPlan plan, TrimVideo video, CancellationToken token, RunLines? runLines = null)
     {
-        var log = await run(VideoProbe("-i " + Quote(output), ""), token).ConfigureAwait(false);
-        var basis = TimeBase.Match(log);
-        if (!basis.Success) return (0, 0, Array.Empty<double>());
+        var args = VideoProbe("-i " + Quote(output), "");
+        Match? basis;
+        List<double> pts;
+        if (runLines == null)
+        {
+            var log = await run(args, token).ConfigureAwait(false);
+            basis = TimeBase.Match(log);
+            pts = FramePts(log);
+        }
+        else
+        {
+            // About one line per frame: megabytes of text for a long video.
+            basis = null;
+            pts = await FramePtsByLine(runLines, args, match => basis = match, token).ConfigureAwait(false);
+        }
+
+        if (basis is not { Success: true }) return (0, 0, Array.Empty<double>());
         var outputTick = 1000 * Number(basis.Groups[1].Value) / Number(basis.Groups[2].Value);
-        var frames = Frame.Matches(log).Cast<Match>().Select(m => Number(m.Groups[1].Value) * outputTick).ToArray();
+        var frames = pts.Select(value => value * outputTick).ToArray();
         var count = 0;
         var joins = new List<double>();
         foreach (var length in plan.FrameCounts.Take(plan.FrameCounts.Count - 1))

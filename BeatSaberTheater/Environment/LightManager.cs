@@ -122,6 +122,20 @@ public class LightManager : MonoBehaviour
         VideoStopped();
     }
 
+    private void OnDestroy()
+    {
+        // RenderTextures aren't freed by the GC: a settings restart would leak these.
+        if (_downscaleTextures == null) return;
+        foreach (var texture in _downscaleTextures)
+        {
+            if (texture == null) continue;
+            texture.Release();
+            Destroy(texture);
+        }
+
+        _downscaleTextures.Clear();
+    }
+
     #endregion
 
     #region Event Handlers

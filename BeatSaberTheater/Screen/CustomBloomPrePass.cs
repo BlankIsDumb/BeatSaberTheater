@@ -19,7 +19,7 @@ public class CustomBloomPrePass : MonoBehaviour
     private readonly Dictionary<Camera, BloomPrePassRenderDataSO.Data> _bloomPrePassRenderDataDict = new();
     private readonly Dictionary<Camera, IBloomPrePassParams> _bloomPrePassParamsDict = new();
 
-    private Material _additiveMaterial = null!;
+    private Material? _additiveMaterial;
     private KawaseBlurRendererSO? _kawaseBlurRenderer;
 
     private Renderer _renderer = null!;
@@ -40,14 +40,8 @@ public class CustomBloomPrePass : MonoBehaviour
         UpdateMesh();
         _renderer = GetComponent<Renderer>();
 
-        _kawaseBlurRenderer = Resources.FindObjectsOfTypeAll<KawaseBlurRendererSO>().FirstOrDefault();
-        if (_kawaseBlurRenderer == null)
-            _loggingService.Error("KawaseBlurRendererSO not found!");
-        else
-            _additiveMaterial = new Material(_kawaseBlurRenderer._additiveMaterial.shader);
-
-        BSEvents.menuSceneLoaded += UpdateMesh;
-        BSEvents.gameSceneLoaded += UpdateMesh;
+        BSEvents.menuSceneLoaded += OnSceneLoaded;
+        BSEvents.gameSceneLoaded += OnSceneLoaded;
         BSEvents.lateMenuSceneLoadedFresh += OnMenuSceneLoaded;
 
         OnMenuSceneLoaded(null);
@@ -56,6 +50,28 @@ public class CustomBloomPrePass : MonoBehaviour
     public void UpdateMesh()
     {
         _mesh = GetComponent<MeshFilter>().mesh;
+    }
+
+    private void OnSceneLoaded()
+    {
+        UpdateMesh();
+        RemoveDestroyedCameras();
+    }
+
+    private void RemoveDestroyedCameras()
+    {
+        List<Camera>? destroyed = null;
+        foreach (var camera in _bloomPrePassDict.Keys)
+            // Unity's bool operator: true once the camera has been destroyed.
+            if (!camera) (destroyed ??= new List<Camera>()).Add(camera);
+        if (destroyed == null) return;
+        foreach (var camera in destroyed)
+        {
+            _bloomPrePassDict.Remove(camera);
+            _bloomPrePassRendererDict.Remove(camera);
+            _bloomPrePassRenderDataDict.Remove(camera);
+            _bloomPrePassParamsDict.Remove(camera);
+        }
     }
 
     public void UpdateScreenDimensions(float width, float height)
@@ -139,24 +155,33 @@ public class CustomBloomPrePass : MonoBehaviour
 
     private void ApplyBloomEffect(Camera camera)
     {
-        //TODO Fix SmoothCamera instead of skipping. Current workaround is to use CameraPlus instead. Investigate what BloomPrePassRendererSO does differently
-        //Mirror cam has no BloomPrePass
-        if (camera.name == "SmoothCamera" || camera.name.StartsWith("MirrorCam") ||
-            camera.name == "BurnMarksCamera") return;
-
         if (BloomIntensity == 0) return;
 
-        try
+        // Runs per camera per frame: the name is read only for a camera seen for the first time.
+        if (!_bloomPrePassDict.TryGetValue(camera, out var bloomPrePass))
         {
-            GetPrivateFields(camera);
-        }
-        catch (Exception e)
-        {
-            _loggingService.Error(e);
-            if (!_bloomPrePassDict.ContainsKey(camera)) _bloomPrePassDict.Add(camera, null);
+            //TODO Fix SmoothCamera instead of skipping. Current workaround is to use CameraPlus instead. Investigate what BloomPrePassRendererSO does differently
+            //Mirror cam has no BloomPrePass
+            var cameraName = camera.name;
+            if (cameraName == "SmoothCamera" || cameraName.StartsWith("MirrorCam") || cameraName == "BurnMarksCamera")
+            {
+                _bloomPrePassDict.Add(camera, null);
+                return;
+            }
+
+            try
+            {
+                GetPrivateFields(camera);
+            }
+            catch (Exception e)
+            {
+                _loggingService.Error(e);
+                if (!_bloomPrePassDict.ContainsKey(camera)) _bloomPrePassDict.Add(camera, null);
+            }
+
+            _bloomPrePassDict.TryGetValue(camera, out bloomPrePass);
         }
 
-        _bloomPrePassDict.TryGetValue(camera, out var bloomPrePass);
         if (bloomPrePass == null) return;
 
         var rendererFound = _bloomPrePassRendererDict.TryGetValue(camera, out var bloomPrePassRenderer);
@@ -223,7 +248,14 @@ public class CustomBloomPrePass : MonoBehaviour
         if (_kawaseBlurRenderer == null)
             _loggingService.Error("KawaseBlurRendererSO not found!");
         else
-            _additiveMaterial = new Material(_kawaseBlurRenderer._additiveMaterial.shader);
+        {
+            var shader = _kawaseBlurRenderer._additiveMaterial.shader;
+            if (_additiveMaterial == null || _additiveMaterial.shader != shader)
+            {
+                if (_additiveMaterial != null) Destroy(_additiveMaterial);
+                _additiveMaterial = new Material(shader);
+            }
+        }
 
         UpdateMesh();
     }
@@ -242,9 +274,15 @@ public class CustomBloomPrePass : MonoBehaviour
 
     private void OnDestroy()
     {
-        BSEvents.menuSceneLoaded -= UpdateMesh;
-        BSEvents.gameSceneLoaded -= UpdateMesh;
+        BSEvents.menuSceneLoaded -= OnSceneLoaded;
+        BSEvents.gameSceneLoaded -= OnSceneLoaded;
         BSEvents.lateMenuSceneLoadedFresh -= OnMenuSceneLoaded;
+        _bloomPrePassDict.Clear();
+        _bloomPrePassRendererDict.Clear();
+        _bloomPrePassRenderDataDict.Clear();
+        _bloomPrePassParamsDict.Clear();
+        if (_additiveMaterial != null) Destroy(_additiveMaterial);
+        _additiveMaterial = null;
     }
 
     private void DoubleBlur(RenderTexture src, RenderTexture dest, KawaseBlurRendererSO.KernelSize kernelSize0,

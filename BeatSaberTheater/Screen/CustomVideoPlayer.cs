@@ -27,6 +27,7 @@ public class CustomVideoPlayer : MonoBehaviour
     private ScreenManager _screenManager = null!;
     private Renderer _screenRenderer = null!;
     private RenderTexture _renderTexture = null!;
+    private Material? _screenMaterial;
 
     private const string MAIN_TEXTURE_NAME = "_MainTex";
     private const string THEATER_TEXTURE_NAME = "_CinemaVideoTexture";
@@ -92,8 +93,9 @@ public class CustomVideoPlayer : MonoBehaviour
 
     public Color ScreenColor
     {
-        get => _screenRenderer.material.color;
-        set => _screenRenderer.material.color = value;
+        // sharedMaterial: reading .material can make a hidden copy.
+        get => _screenRenderer.sharedMaterial.color;
+        set => _screenRenderer.sharedMaterial.color = value;
     }
 
     public bool VideoEnded { get; private set; }
@@ -135,8 +137,8 @@ public class CustomVideoPlayer : MonoBehaviour
         _screenManager = new ScreenManager(_config, _curvedSurfaceFactory, _customBloomPrePassFactory, _loggingService);
         CreateScreen();
         _screenRenderer = _screenManager.GetRenderer();
-        _screenRenderer.material = new Material(GetShader().Result) { color = _screenColorOff };
-        _screenRenderer.material.enableInstancing = true;
+        _screenMaterial = new Material(GetShader().Result) { color = _screenColorOff, enableInstancing = true };
+        _screenRenderer.sharedMaterial = _screenMaterial;
 
         _player = gameObject.AddComponent<VideoPlayer>();
         _player.source = VideoSource.Url;
@@ -240,7 +242,14 @@ public class CustomVideoPlayer : MonoBehaviour
         BSEvents.lateMenuSceneLoadedFresh -= CreateScreenAndPlayer;
         BSEvents.menuSceneLoaded -= OnMenuSceneLoaded;
         _easingHandler.EasingUpdate -= FadeHandlerUpdate;
-        _renderTexture.Release();
+        if (_renderTexture != null)
+        {
+            _renderTexture.Release();
+            Destroy(_renderTexture);
+        }
+
+        if (_screenMaterial != null) Destroy(_screenMaterial);
+        _screenMaterial = null;
     }
 
     #endregion

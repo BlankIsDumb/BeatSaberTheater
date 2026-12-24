@@ -61,6 +61,7 @@ internal sealed class LibraryCatalog
         var stopwatch = Stopwatch.StartNew();
         var levels = new List<LevelEntry>();
         var seen = new HashSet<string>(StringComparer.Ordinal);
+        var wipFolderNames = VideoLoader.WipFolderNames();
         Add(Loader.CustomLevels.Values, official: false);
         Add(Loader.CustomWIPLevels.Values, official: false);
         Add(Loader.CachedWIPLevels.Values, official: false);
@@ -75,7 +76,7 @@ internal sealed class LibraryCatalog
             {
                 if (!seen.Add(level.levelID)) continue;
                 var mapDir = official ? null : _loader.GetMapPath(level, quiet: true);
-                levels.Add(new LevelEntry(level, mapDir, VideoLoader.IsWipFolder(mapDir), !official));
+                levels.Add(new LevelEntry(level, mapDir, VideoLoader.IsWipFolder(mapDir, wipFolderNames), !official));
             }
         }
     }
@@ -99,27 +100,66 @@ internal sealed class LibraryCatalog
         var checkedMaps = 0;
         var skipped = 0;
         var unreadableMaps = 0;
+        // Once per scan: most levels have no binding folder, so they need no binding probes.
+        var index = LibraryPaths.BindingFolderIndex.Capture(out var indexError);
+        if (indexError != null) _log.Debug($"Couldn't list binding folders, checking each map: {indexError.Message}");
+        var indexMatches = 0;
         foreach (var entry in levels)
         {
             token.ThrowIfCancellationRequested();
             var mapDir = entry.MapDir;
             var authoring = entry.Authoring;
-            var wasSkipped = entry.IsCustom && (mapDir == null || !Directory.Exists(mapDir));
+            var readFailed = false;
+            IReadOnlyCollection<string>? mapConfigNames = null;
+            bool wasSkipped;
+            if (index == null || !entry.IsCustom || mapDir == null)
+            {
+                wasSkipped = entry.IsCustom && (mapDir == null || !Directory.Exists(mapDir));
+            }
+            else
+            {
+                // One filtered listing replaces the existence check and the config probes.
+                wasSkipped = false;
+                try
+                {
+                    mapConfigNames = ListMapConfigs(mapDir);
+                }
+                catch (DirectoryNotFoundException)
+                {
+                    wasSkipped = true;
+                }
+                catch (Exception e)
+                {
+                    readFailed = true;
+                    _log.Debug($"Could not list {mapDir} for library usage: {e}");
+                }
+            }
+
             if (wasSkipped)
             {
                 skipped++;
                 mapDir = null;
                 authoring = false;
+                mapConfigNames = null;
             }
 
-            var readFailed = false;
             try
             {
                 var level = entry.Level;
                 string? bindingDir = null;
+                var noBindingFolder = false;
                 if (!authoring)
                 {
                     var primary = LibraryPaths.PrimaryBindingDir(level);
+                    // Never null: the mapper, playlist and bundled layers are read only with a binding folder.
+                    bindingDir = primary;
+                    noBindingFolder = index != null && !index.HasPrimary(primary) && !index.HasFallback(level.levelID, out _);
+                    if (index != null && !noBindingFolder) indexMatches++;
+                }
+
+                if (!authoring && !noBindingFolder)
+                {
+                    var primary = bindingDir!;
                     bindingDir = LibraryPaths.ChooseBindingDir(primary, LibraryPaths.FallbackBindingDir(level.levelID));
                     if (bindingDir != primary)
                     {
@@ -137,10 +177,11 @@ internal sealed class LibraryCatalog
                     }
                 }
 
-                var layer = LayerReader.Read(_loader, authoring, mapDir, bindingDir, level, null, quiet: true);
+                var layer = LayerReader.Read(_loader, authoring, mapDir, bindingDir, level, null, quiet: true,
+                    skipUserLayer: noBindingFolder, mapConfigNames: mapConfigNames);
                 readFailed |= layer.ReadFailed;
                 VideoOverlay? overlay = null;
-                if (bindingDir != null)
+                if (bindingDir != null && !noBindingFolder)
                     readFailed |= VideoOverlay.TryRead(Path.Combine(bindingDir, VideoOverlay.FileName), out overlay, _log)
                         == VideoOverlay.ReadStatus.Failed;
                 if (layer.Config is not { } config)
@@ -209,6 +250,7 @@ internal sealed class LibraryCatalog
             }
         }
 
+        if (index != null) _log.Debug($"Library scan: {indexMatches} levels have a binding folder");
         token.ThrowIfCancellationRequested();
         var unused = new HashSet<string>(assets.Select(asset => asset.Key)
             .Where(key => !users.ContainsKey(key) && !protectedKeys.Contains(key) && !_registry.IsKeyBusy(key)),
@@ -228,6 +270,21 @@ internal sealed class LibraryCatalog
             CaptureMs = captureMs,
             WorkerMs = stopwatch.ElapsedMilliseconds
         };
+    }
+
+    // Materialized here: the listing throws on its first MoveNext.
+    private static List<string> ListMapConfigs(string mapDir)
+    {
+        var names = new List<string>(2);
+        foreach (var path in Directory.EnumerateFiles(mapDir, "*-video.json"))
+        {
+            var name = Path.GetFileName(path);
+            if (string.Equals(name, VideoLoader.LEGACY_CONFIG_FILENAME, StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(name, VideoLoader.CONFIG_FILENAME, StringComparison.OrdinalIgnoreCase))
+                names.Add(name);
+        }
+
+        return names;
     }
 
     private static void ProbeBinding(string path)

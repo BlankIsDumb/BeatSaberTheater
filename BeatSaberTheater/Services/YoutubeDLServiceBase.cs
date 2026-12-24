@@ -13,7 +13,7 @@ internal abstract class YoutubeDLServiceBase : IInitializable
     private readonly string _ffmpegFilepath = Path.Combine(TheaterFileHelpers.TheaterLibsPath, "ffmpeg.exe");
     protected readonly PluginConfig _config;
 
-    private bool? _librariesAvailable;
+    private bool _librariesAvailable;
 
     protected readonly LoggingService _loggingService;
     protected readonly YtDlpUpdateService _ytDlpUpdateService;
@@ -27,10 +27,11 @@ internal abstract class YoutubeDLServiceBase : IInitializable
 
     public bool LibrariesAvailable()
     {
-        if (_librariesAvailable != null) return _librariesAvailable.Value;
+        if (_librariesAvailable) return true;
 
+        // Only true is cached: on a first launch yt-dlp arrives after this container starts.
         _librariesAvailable = File.Exists(_ytDlpUpdateService.YtDlpPath) && File.Exists(_ffmpegFilepath);
-        return _librariesAvailable.Value;
+        return _librariesAvailable;
     }
 
     private static string GetConfigFileArgument(bool autoConfig)
