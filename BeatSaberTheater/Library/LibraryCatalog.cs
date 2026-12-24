@@ -139,25 +139,42 @@ internal sealed class LibraryCatalog
 
                 var layer = LayerReader.Read(_loader, authoring, mapDir, bindingDir, level, null, quiet: true);
                 readFailed |= layer.ReadFailed;
-                if (layer.Config is not { } config) continue;
+                VideoOverlay? overlay = null;
+                if (bindingDir != null)
+                    readFailed |= VideoOverlay.TryRead(Path.Combine(bindingDir, VideoOverlay.FileName), out overlay, _log)
+                        == VideoOverlay.ReadStatus.Failed;
+                if (layer.Config is not { } config)
+                {
+                    ProtectUnresolvedOverlay();
+                    continue;
+                }
+
+                TrimSpec.WarnInvalid(config.trim, layer.ConfigFile ?? layer.SourceDir, _log);
 
                 config.Kind = layer.Kind;
                 config.Source = VideoSource.Parse(config, layer.SourceDir, layer.Kind is ConfigKind.Mapper or
                     ConfigKind.Authoring ? LocalBase.Map : LocalBase.Binding);
-                var identity = config.Source.Identity;
-                if (config.IsOverlayBacked && identity != null && bindingDir != null &&
-                    VideoOverlay.TryRead(Path.Combine(bindingDir, VideoOverlay.FileName), out var overlay, null) ==
-                    VideoOverlay.ReadStatus.Ok && overlay!.sourceIdentity == identity && overlay.videoOff) continue;
+                if (overlay != null && (!config.IsOverlayBacked || !overlay.Matches(config)))
+                    ProtectUnresolvedOverlay();
+                if (config.IsOverlayBacked && overlay?.Apply(config) == true) continue;
 
                 var keys = new HashSet<string>(StringComparer.Ordinal);
-                foreach (var format in Formats)
+                var effectiveKey = TrimSpec.EffectiveAssetKey(config);
+                if (TrimSpec.EffectiveTrim(config) != null && effectiveKey != null)
                 {
-                    var path = MediaResolver.ExplicitMediaPath(config, format);
-                    var key = AssetLibrary.KeyFromMediaPath(path);
-                    if (key == null && path == null && config.Source.AssetKey is { } sourceKey &&
-                        byKey.TryGetValue(sourceKey, out var asset) && asset.Media.Any(file => file.Format == format))
-                        key = sourceKey;
-                    if (key != null) keys.Add(key);
+                    keys.Add(effectiveKey);
+                }
+                else
+                {
+                    foreach (var format in Formats)
+                    {
+                        var path = MediaResolver.ExplicitMediaPath(config, format);
+                        var key = AssetLibrary.KeyFromMediaPath(path);
+                        if (key == null && path == null && effectiveKey != null &&
+                            byKey.TryGetValue(effectiveKey, out var asset) && asset.Media.Any(file => file.Format == format))
+                            key = effectiveKey;
+                        if (key != null) keys.Add(key);
+                    }
                 }
 
                 if (keys.Count == 0) continue;
@@ -169,6 +186,15 @@ internal sealed class LibraryCatalog
                 {
                     if (!users.TryGetValue(key, out var names)) users.Add(key, names = new List<string>());
                     names.Add(displayName);
+                }
+
+                void ProtectUnresolvedOverlay()
+                {
+                    if (overlay is not { offOnly: false, trimCleared: false, trim: { IsValid: true } spec }) return;
+                    foreach (var asset in assets.Where(asset => asset.Trim != null &&
+                        asset.Source.Identity == overlay.sourceIdentity &&
+                        Sync.Trim.TrimRanges.Same(asset.Trim!.Spec.Keep, spec.Keep)))
+                        protectedKeys.Add(asset.Key);
                 }
             }
             catch (Exception e)

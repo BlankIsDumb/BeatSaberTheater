@@ -15,6 +15,7 @@ internal static class LibraryPaths
     public static string TheaterOstRoot => Path.Combine(CustomLevelsRoot, "TheaterOSTVideos");
     public static string LibraryRoot => Path.Combine(CustomLevelsRoot, "TheaterLibrary");
     public static string StagingRoot => Path.Combine(LibraryRoot, "_staging");
+    public static string TrimStagingRoot => Path.Combine(LibraryRoot, "_trimstaging");
 
     public static string AssetDir(string key) => Path.Combine(LibraryRoot, key);
     public static string AssetMediaPath(string key, VideoFormats.Format format) =>

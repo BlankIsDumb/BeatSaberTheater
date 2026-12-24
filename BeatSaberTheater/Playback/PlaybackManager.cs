@@ -5,6 +5,7 @@ using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.Linq;
+using System.Threading;
 using System.Threading.Tasks;
 using BeatSaberTheater.Download;
 using BeatSaberTheater.Environment.Interfaces;
@@ -13,6 +14,7 @@ using BeatSaberTheater.Screen;
 using BeatSaberTheater.Screen.Interfaces;
 using BeatSaberTheater.Settings;
 using BeatSaberTheater.Util;
+using BeatSaberTheater.Sync.Trim;
 using BeatSaberTheater.Video;
 using BeatSaberTheater.Video.Config;
 using BeatSaberTheater.Video.Selection;
@@ -27,6 +29,9 @@ using Zenject;
 using Scene = BeatSaberTheater.Util.Scene;
 
 namespace BeatSaberTheater.Playback;
+
+internal sealed record TrimPreview(string ParentPath, IReadOnlyList<TrimPiece> Pieces,
+    float StartSongTime, float? StopSongTime, CancellationToken Token);
 
 public class PlaybackManager : MonoBehaviour, IDisposable
 {
@@ -49,6 +54,31 @@ public class PlaybackManager : MonoBehaviour, IDisposable
     private string? _preparingPath;
     private string? _selectedMediaPath;
     private int _previewGeneration;
+    private TrimPreview? _trimPreview;
+    private int _trimPreviewPiece;
+    // Playing: the session's song clock has started. Still: the parent is prepared and paused on one frame, and this
+    // stays false.
+    private bool _trimSongStarted;
+    // The audio source the playing session's clock runs on. Another source (the menu music) is never the trim clock.
+    private AudioSource? _trimClockSource;
+    // The session's last song time: the still frame's time, or the song clock while playing.
+    private double _trimLastMs;
+    // A still frame waiting for the seek throttle (one seek per 100 ms, the latest request wins)
+    private double? _trimStillPending;
+    private float _trimNextSeekAt;
+    private bool _trimStillWaiting;
+    private float _trimStillDeadline;
+    private string? PlaybackPath => _trimPreview?.ParentPath ?? _videoConfig?.ResolvedPath;
+    private bool PlaybackReady => _trimPreview is { } preview
+        ? !preview.Token.IsCancellationRequested : _videoConfig?.IsPlayable == true;
+    private float PlaybackOffset => _trimPreview is { } preview
+        ? (float)(preview.Pieces[_trimPreviewPiece].OffsetMs / 1000) : _videoConfig?.GetOffsetInSec() ?? 0f;
+    internal double? TrimPreviewSongMs => _trimPreview != null && _trimSongStarted && _activeAudioSource != null &&
+        _activeAudioSource == _trimClockSource ? 1000.0 * _activeAudioSource.time : null;
+    internal event Action<string>? TrimPreviewError;
+    internal TrimPreview? ActiveTrimPreview => _trimPreview;
+    // Raised once per session, whatever ends it, with the last song time in ms (captured before teardown).
+    internal event Action<TrimPreview, double>? TrimPreviewEnded;
     private float _previewStartTime;
     private DateTime _previewSyncStartTime;
     private float _previewTimeRemaining;
@@ -213,6 +243,7 @@ public class PlaybackManager : MonoBehaviour, IDisposable
 
     private void OnDestroy()
     {
+        EndTrimPreview(stopMusic: true, reprepare: false);
         StopPerfLogger(); // Temporary performance logger: remove together with the sync check logger
 
         if (_videoPlayer != null)
@@ -233,6 +264,13 @@ public class PlaybackManager : MonoBehaviour, IDisposable
 
     private void Update()
     {
+        if (_trimPreview is { } preview)
+        {
+            // The explicit stop time is also the song-end handler: it ends the session through the normal path.
+            if (preview.Token.IsCancellationRequested || _trimSongStarted && TrimSongEnded(preview))
+                StopTrimPreview();
+            else if (!_trimSongStarted && !IsPreviewPlaying) UpdateTrimStill(preview);
+        }
         // Permanent Display preview checks: keep them in Update when the performance logger is removed.
         // The white test can end without SetBrightnessPreview, for example when a Stop() clears it or a video takes over.
         // Release it then, so the flag never outlives the texture.
@@ -584,7 +622,8 @@ public class PlaybackManager : MonoBehaviour, IDisposable
 
         if (_videoConfig.PlaybackDisabledByMissingSuggestion)
         {
-            if (!_whiteTestShown) _videoPlayer.FadeOut(0.1f);
+            // An open trim editor keeps the player: this fade would unload its video when it ends.
+            if (!_whiteTestShown && _trimPreview == null) _videoPlayer.FadeOut(0.1f);
         }
         else
         {
@@ -624,8 +663,30 @@ public class PlaybackManager : MonoBehaviour, IDisposable
     private void FrameReadyCore(VideoPlayer videoPlayer, long frame)
     {
         if (_activeAudioSource == null || _videoConfig == null) return;
+        // A still trim frame doesn't follow the menu audio and doesn't change the brightness.
+        if (_trimPreview != null && !_trimSongStarted) return;
 
         var audioSourceTime = _activeAudioSource.time;
+        if (_trimPreview is { } preview && _trimSongStarted && _activeAudioSource.isPlaying)
+        {
+            var previous = _trimPreviewPiece;
+            SelectTrimPreviewPiece(preview, audioSourceTime * 1000.0);
+            if (preview.Pieces[previous].OffsetMs != preview.Pieces[_trimPreviewPiece].OffsetMs)
+            {
+                // No audio pause here: the song clock keeps advancing during the parent seek.
+                CancelStartSync();
+                _lastKnownAudioSourceTime = audioSourceTime;
+                var pieceTarget = GetTargetTime();
+                if (_videoPlayer.VideoDuration > 0 && pieceTarget >= _videoPlayer.VideoDuration)
+                {
+                    HideTrimPastEnd();
+                    return;
+                }
+                _videoPlayer.PlayerTime = ClampToVideo(pieceTarget);
+                ArmStartSync(learnable: false);
+                return;
+            }
+        }
         // Once this play reaches its first note, start sync never re-arms (the user's rule: nothing changes after that)
         if (!_firstNoteReached && _firstNoteSongTime is { } firstNoteTime &&
             audioSourceTime >= firstNoteTime - FirstNoteMarginSeconds)
@@ -643,7 +704,8 @@ public class PlaybackManager : MonoBehaviour, IDisposable
         var targetTime = GetTargetTime();
         var referenceTime = GetReferenceTime();
         var videoDuration = _videoPlayer.VideoDuration;
-        if (videoDuration > 0)
+        // A trim session never wraps: past the video's end it stays dark.
+        if (videoDuration > 0 && _trimPreview == null)
         {
             targetTime %= videoDuration;
             referenceTime %= videoDuration;
@@ -672,11 +734,11 @@ public class PlaybackManager : MonoBehaviour, IDisposable
         if (_config.DebugLogging && _videoPlayer.IsPlaying && !_videoPlayer.IsSyncing)
             RecordSyncCheck(playerTime - referenceTime, audioSourceTime);
 
-        if (_videoConfig.endVideoAt.HasValue)
+        if (_trimPreview == null && _videoConfig.GetPlaybackEnd() is { } end)
         {
-            if (referenceTime >= _videoConfig.endVideoAt - 1f)
+            if (referenceTime >= end - 1f)
             {
-                var brightness = Math.Max(0f, _videoConfig.endVideoAt.Value - referenceTime);
+                var brightness = Math.Max(0f, end - referenceTime);
                 _videoPlayer.SetBrightness(brightness);
             }
         }
@@ -755,6 +817,7 @@ public class PlaybackManager : MonoBehaviour, IDisposable
 
     public void GameSceneLoaded()
     {
+        EndTrimPreview(stopMusic: true, reprepare: false);
         CancelResyncAudioPause();
         _brightnessPreviewOpen = false;
         SetBrightnessPreview(false);
@@ -866,6 +929,7 @@ public class PlaybackManager : MonoBehaviour, IDisposable
             return;
         }
 
+        EndTrimPreview(stopMusic: true, reprepare: false);
         if (_activeScene == Scene.Menu) StopPreview(true);
         var previousPath = _selectedMediaPath;
         var currentPath = config?.ResolvedPath;
@@ -999,7 +1063,7 @@ public class PlaybackManager : MonoBehaviour, IDisposable
     private void OnPrepareComplete(VideoPlayer player)
     {
         _preparingPath = null;
-        if (string.IsNullOrEmpty(player.url) || player.url != _videoConfig?.ResolvedPath || !player.isPrepared) return;
+        if (string.IsNullOrEmpty(player.url) || !VideoPathsEqual(player.url, PlaybackPath) || !player.isPrepared) return;
 
         if (_offsetAfterPrepare > 0)
         {
@@ -1037,10 +1101,23 @@ public class PlaybackManager : MonoBehaviour, IDisposable
     public void UpdateSongPreviewPlayer(SongPreviewPlayer.AudioSourceVolumeController[] audioSourceControllers,
         AudioSource? activeAudioSource, float startTime, float timeRemaining, bool isDefault)
     {
+        // Keep the trim session's last song time before its audio source can change.
+        if (_trimPreview != null) TrimSongMsNow();
         _audioSourceControllers = audioSourceControllers;
         _activeAudioSource = activeAudioSource;
         _lastKnownAudioSourceTime = 0;
         if (_activeAudioSource == null) _loggingService.Debug("Active AudioSource null in SongPreviewPlayer update");
+        // A still trim frame ignores the menu music, which may play under it. Only the state that the normal preview
+        // needs after the editor closes is kept.
+        if (_trimPreview != null && !_trimSongStarted && !IsPreviewPlaying)
+        {
+            _previewWaitingForPreviewPlayer = isDefault;
+            if (isDefault) return;
+            _previewStartTime = startTime;
+            _previewTimeRemaining = timeRemaining;
+            _previewSyncStartTime = DateTime.Now;
+            return;
+        }
 
         if (IsPreviewPlaying)
         {
@@ -1130,7 +1207,12 @@ public class PlaybackManager : MonoBehaviour, IDisposable
                 _songSpeed = BS_Utils.Plugin.LevelData.GameplayCoreSceneSetupData.practiceSettings.songSpeedMul;
         }
 
-        var totalOffset = startTime * _videoConfig.PlaybackSpeed + _videoConfig.GetOffsetInSec();
+        if (_trimPreview is { } preview)
+        {
+            if (preview.Token.IsCancellationRequested) return;
+            SelectTrimPreviewPiece(preview, startTime * 1000.0);
+        }
+        var totalOffset = startTime * _videoConfig.PlaybackSpeed + PlaybackOffset;
 
         // Cinema blocked starts below 1x at a positive video position because Unity 2019 could crash.
         // The game now runs Unity 2022.3. Starting at 1x and switching on the first frame avoids that start condition.
@@ -1151,11 +1233,20 @@ public class PlaybackManager : MonoBehaviour, IDisposable
         // Start at the configured picture lead. Preview keeps its audio-to-audio target.
         totalOffset += LeadVideoSeconds;
 
-        if (_videoConfig.endVideoAt != null && totalOffset > _videoConfig.endVideoAt)
-            totalOffset = _videoConfig.endVideoAt.Value;
+        if (_trimPreview == null && _videoConfig.GetPlaybackEnd() is { } end && totalOffset > end)
+            totalOffset = end;
 
         // This will fail if the video is not prepared yet
-        if (_videoPlayer.VideoDuration > 0) totalOffset %= _videoPlayer.VideoDuration;
+        if (_trimPreview != null)
+        {
+            // A trim session never wraps by the video's duration: after its end the screen stays dark.
+            if (_videoPlayer.VideoDuration > 0 && totalOffset >= _videoPlayer.VideoDuration)
+            {
+                HideTrimPastEnd();
+                return;
+            }
+        }
+        else if (_videoPlayer.VideoDuration > 0) totalOffset %= _videoPlayer.VideoDuration;
 
         // This fixes an issue where the Unity video player sometimes ignores a change in the .time property if the time is very small and the player is currently playing
         if (Math.Abs(totalOffset) < 0.001f)
@@ -1180,7 +1271,7 @@ public class PlaybackManager : MonoBehaviour, IDisposable
         if (totalOffset < 0)
         {
             // Only song starts teach the start-up delay: menu starts follow the preview audio and vary far more
-            if (!IsPreviewPlaying)
+            if (!IsPreviewPlaying || _trimPreview != null)
                 StartDelayedPlay(armStartSync: true, learnable: _activeScene == Scene.SoloGameplay);
             else
             {
@@ -1234,7 +1325,7 @@ public class PlaybackManager : MonoBehaviour, IDisposable
 
     private IEnumerator PlayVideoDelayedCoroutine(bool armStartSync, bool learnable)
     {
-        var compensationMs = _config.StartDelayCompensationMs;
+        var compensationMs = _trimPreview == null ? _config.StartDelayCompensationMs : 0;
         // The learned start-up delay, in video seconds: Play() is called this much before the video is due
         var compensationVideo = compensationMs / 1000f * TargetVideoSpeed;
         _loggingService.Debug($"Waiting for the song clock before playing video (start delay compensation {compensationMs} ms)");
@@ -1284,12 +1375,19 @@ public class PlaybackManager : MonoBehaviour, IDisposable
         StartVideoPlayback();
     }
 
-    // Wraps to the video length (like the existing resync code) and never goes below 0
+    // Wraps to the video length (like the existing resync code) and never goes below 0. A trim session never wraps.
     private float ClampToVideo(float videoTime)
     {
         var duration = _videoPlayer.VideoDuration;
-        if (duration > 0) videoTime %= duration;
+        if (duration > 0) videoTime = _trimPreview != null ? Math.Min(videoTime, duration) : videoTime % duration;
         return Math.Max(0f, videoTime);
+    }
+
+    private void HideTrimPastEnd()
+    {
+        CancelStartSync();
+        _videoPlayer.Pause();
+        _videoPlayer.HideKeepLoaded();
     }
 
     private IEnumerator PlayVideoAfterAudioSourceCoroutine(bool preview)
@@ -1363,7 +1461,13 @@ public class PlaybackManager : MonoBehaviour, IDisposable
         {
             _lastKnownAudioSourceTime = 0;
             _loggingService.Debug($"Waiting for AudioSource {_activeAudioSource.name} to start playing");
-            yield return new WaitUntil(() => _activeAudioSource.isPlaying);
+            yield return new WaitUntil(() => _activeAudioSource != null && _activeAudioSource.isPlaying);
+            if (_trimPreview != null)
+            {
+                _trimSongStarted = true;
+                _trimClockSource = _activeAudioSource;
+                yield return new WaitUntil(() => _videoPlayer.PlayerIsPrepared);
+            }
             startTime = _activeAudioSource.time;
         }
         else
@@ -1389,7 +1493,7 @@ public class PlaybackManager : MonoBehaviour, IDisposable
     public void ResumeVideo()
     {
         ResetVideoCadence(); // Temporary performance logger: a pause isn't a video stall
-        if (!_config.TheaterActive || _videoPlayer.IsPlaying || _videoConfig == null || !_videoConfig.IsPlayable ||
+        if (!_config.TheaterActive || _videoPlayer.IsPlaying || _videoConfig == null || !PlaybackReady ||
             (_videoPlayer.VideoEnded && _videoConfig.loop != true)) return;
 
         // PauseVideo cancelled any running start check; a pause before the first note gets a fresh one
@@ -1406,7 +1510,7 @@ public class PlaybackManager : MonoBehaviour, IDisposable
 
     public void ResyncVideo(float? referenceTime = null)
     {
-        if (_activeAudioSource == null || _videoConfig == null || !_videoConfig.IsPlayable) return;
+        if (_activeAudioSource == null || !PlaybackReady || _trimPreview != null && !_trimSongStarted) return;
 
         float newTime;
         if (referenceTime != null)
@@ -1426,6 +1530,11 @@ public class PlaybackManager : MonoBehaviour, IDisposable
         }
         else if (newTime > _videoPlayer.VideoDuration && _videoPlayer.VideoDuration > 0)
         {
+            if (_trimPreview != null)
+            {
+                HideTrimPastEnd();
+                return;
+            }
             newTime %= _videoPlayer.VideoDuration;
         }
 
@@ -1477,10 +1586,17 @@ public class PlaybackManager : MonoBehaviour, IDisposable
             return;
         }
 
+        if (_trimPreview != null && VideoPathsEqual(failingPath, PlaybackPath))
+        {
+            _loggingService.Warn($"Trim preview error: {message}");
+            StopTrimPreview();
+            TrimPreviewError?.Invoke("The full video couldn't be previewed. See the log.");
+            return;
+        }
         StopPlayback();
         UnloadVideo();
         _previewWaitingForVideoPlayer = true;
-        if (_videoConfig == null || !VideoPathsEqual(failingPath, _videoConfig.ResolvedPath))
+        if (_videoConfig == null || !VideoPathsEqual(failingPath, PlaybackPath))
         {
             _loggingService.Warn("The playback error was for a different file than the selected video's.");
             return;
@@ -1574,10 +1690,15 @@ public class PlaybackManager : MonoBehaviour, IDisposable
         if (_videoPlayer.IsSyncing || !_videoPlayer.IsPlaying || _activeAudioSource?.isPlaying != true ||
             _speedPendingFirstFrame) return;
 
-        // Wrap like FrameReadyCore, so a looping video past its length isn't measured against the unwrapped target
+        // Wrap like FrameReadyCore, so a looping video past its length isn't measured against the unwrapped target.
+        // A trim session never wraps.
         var startSyncTarget = GetTargetTime();
         var startSyncDuration = _videoPlayer.VideoDuration;
-        if (startSyncDuration > 0) startSyncTarget %= startSyncDuration;
+        if (startSyncDuration > 0)
+        {
+            if (_trimPreview == null) startSyncTarget %= startSyncDuration;
+            else if (startSyncTarget >= startSyncDuration) return;
+        }
         var aheadMs = (_videoPlayer.PlayerTime - startSyncTarget) * 1000;
         var now = Time.realtimeSinceStartup;
         if (_startSyncPhase == StartSyncPhase.WaitingForFirstFrame)
@@ -1792,18 +1913,19 @@ public class PlaybackManager : MonoBehaviour, IDisposable
         {
             _videoPlayer.Pause();
         }
-        if (_videoConfig.DownloadState != DownloadState.Downloaded)
+        var preview = _trimPreview;
+        if (preview == null && _videoConfig.DownloadState != DownloadState.Downloaded)
         {
             _loggingService.Debug("Video is not downloaded, stopping prepare");
             if (!_whiteTestShown) _videoPlayer.FadeOut();
             yield break;
         }
 
-        _videoPlayer.LoopVideo(video.loop == true);
+        _videoPlayer.LoopVideo(preview == null && video.loop == true);
         SetVideoPlayerScreenShaderParameters(video);
         _videoPlayer.SetBloomIntensity(video.bloom);
 
-        var videoPath = video.ResolvedPath;
+        var videoPath = PlaybackPath;
         if (videoPath == null)
         {
             _loggingService.Debug("Video file with desired format not found, stopping prepare");
@@ -1816,7 +1938,8 @@ public class PlaybackManager : MonoBehaviour, IDisposable
         {
             var availability = Task.Run(() => WaitForMediaFile(videoPath));
             yield return new WaitUntil(() => availability.IsCompleted);
-            if (!ReferenceEquals(_videoConfig, video) || generation != video.SelectionGeneration) yield break;
+            if (!ReferenceEquals(_videoConfig, video) || generation != video.SelectionGeneration ||
+                !ReferenceEquals(_trimPreview, preview) || preview?.Token.IsCancellationRequested == true) yield break;
             if (availability.IsFaulted) _loggingService.Warn(availability.Exception!);
         }
 
@@ -1882,7 +2005,7 @@ public class PlaybackManager : MonoBehaviour, IDisposable
     public void ApplyOffsetToVideo()
     {
         CancelStartSync();
-        if (_activeAudioSource == null || _videoConfig == null || !_videoConfig.IsPlayable) return;
+        if (_activeAudioSource == null || !PlaybackReady || _trimPreview != null && !_trimSongStarted) return;
 
         var newTime = GetTargetTime();
 
@@ -1895,6 +2018,11 @@ public class PlaybackManager : MonoBehaviour, IDisposable
         }
         else if (newTime >= _videoPlayer.VideoDuration && _videoPlayer.VideoDuration > 0)
         {
+            if (_trimPreview != null)
+            {
+                HideTrimPastEnd();
+                return;
+            }
             newTime %= _videoPlayer.VideoDuration;
         }
 
@@ -1947,6 +2075,190 @@ public class PlaybackManager : MonoBehaviour, IDisposable
         }
     }
 
+    // Plays a trim session from its start time (Playing mode).
+    internal async Task StartTrimPreview(TrimPreview preview)
+    {
+        if (!BeginTrimSession(preview, preview.StartSongTime * 1000.0)) return;
+        var generation = _previewGeneration;
+        await StartPreview(preview.StartSongTime);
+        // A start that failed (for example the song loader threw) never starts the song clock that ends the session.
+        // A switch to Still while the clip loaded isn't a failure.
+        if (ReferenceEquals(_trimPreview, preview) && !IsPreviewPlaying && generation == _previewGeneration)
+        {
+            EndTrimPreview(stopMusic: true, reprepare: true);
+            TrimPreviewError?.Invoke("The preview couldn't start. See the log.");
+        }
+    }
+
+    // Shows the frame a song time maps to, paused (Still mode). Makes the session active if it isn't, without starting
+    // the song, and switches a playing session to Still without unloading the parent.
+    internal void ShowTrimFrame(TrimPreview preview, double songMs)
+    {
+        if (preview.Token.IsCancellationRequested || _activeScene != Scene.Menu || _videoPlayer == null) return;
+        if (!ReferenceEquals(_trimPreview, preview))
+        {
+            if (!BeginTrimSession(preview, songMs)) return;
+        }
+        else if (_trimSongStarted || IsPreviewPlaying)
+        {
+            TrimSongMsNow();
+            _trimSongStarted = false;
+            StopTrimAudio();
+        }
+        _trimLastMs = songMs;
+        _trimStillPending = songMs;
+    }
+
+    // Makes a session active without starting its song. A session on the same, already loaded parent takes over the
+    // player as it is (the previous one ends without an unload); otherwise the parent is prepared.
+    private bool BeginTrimSession(TrimPreview preview, double songMs)
+    {
+        if (preview.Token.IsCancellationRequested || _selectionService.Current is not { } video) return false;
+        var previous = _trimPreview;
+        var handoff = previous != null && VideoPathsEqual(previous.ParentPath, preview.ParentPath) &&
+                      VideoPathsEqual(_videoPlayer.Url, preview.ParentPath) &&
+                      (_videoPlayer.PlayerIsPrepared || VideoPathsEqual(_preparingPath, preview.ParentPath));
+        var previousMs = previous != null ? TrimSongMsNow() : 0;
+        if (previous == null) StopPreview(true);
+        else if (!handoff) EndTrimPreview(stopMusic: true, reprepare: false);
+        _trimPreview = preview;
+        _trimPreviewPiece = 0;
+        _trimSongStarted = false;
+        _trimClockSource = null;
+        _trimLastMs = songMs;
+        ClearTrimStill();
+        SelectTrimPreviewPiece(preview, songMs);
+        if (handoff)
+        {
+            StopTrimAudio();
+            TrimPreviewEnded?.Invoke(previous!, previousMs);
+        }
+        else
+        {
+            StopAndUnloadVideo();
+            PrepareVideo(video);
+        }
+        return ReferenceEquals(_trimPreview, preview);
+    }
+
+    // Stops the trim session's song and pauses the parent, keeping it loaded. _trimSongStarted must already be false,
+    // so the menu music's crossfade callback leaves the session alone.
+    private void StopTrimAudio()
+    {
+        CancelResyncAudioPause();
+        _lateStartPending = false;
+        _offsetAfterPrepare = 0;
+        CancelStartSync();
+        StopAllCoroutines();
+        _videoPlayer.RemoveFrameReadyEventHandler(ApplySpeedOnFirstFrame);
+        _speedPendingFirstFrame = false;
+        if (IsPreviewPlaying)
+        {
+            _previewGeneration++;
+            IsPreviewPlaying = false;
+            SetAudioSourcePanning(0f);
+            if (_songPreviewPlayer != null) _songPreviewPlayer.CrossfadeToDefault();
+        }
+        _videoPlayer.Mute();
+        _videoPlayer.Pause();
+        // Stopping the coroutines may have cut a parent prepare short before it set the URL.
+        if (_trimPreview is { } preview && !VideoPathsEqual(_videoPlayer.Url, preview.ParentPath) &&
+            _selectionService.Current is { } video)
+            PrepareVideo(video);
+    }
+
+    private double TrimSongMsNow()
+    {
+        if (_trimSongStarted && _activeAudioSource != null && _activeAudioSource == _trimClockSource &&
+            _activeAudioSource.time is > 0 and var time)
+            _trimLastMs = 1000.0 * time;
+        return _trimLastMs;
+    }
+
+    // Whether a playing session's song is over: at its stop time, when the clip ran out because a hitch skipped the stop
+    // time (a finished source reads 0, a paused one keeps its time), or when something else took over the preview player.
+    private bool TrimSongEnded(TrimPreview preview)
+    {
+        if (_activeAudioSource == null || _activeAudioSource != _trimClockSource) return true;
+        var songMs = TrimSongMsNow();
+        if (preview.StopSongTime is { } stop && _activeAudioSource.time >= stop) return true;
+        return !_activeAudioSource.isPlaying && _activeAudioSource.time <= 0 && !_videoPlayer.IsSyncing && songMs > 1000;
+    }
+
+    private void UpdateTrimStill(TrimPreview preview)
+    {
+        var now = Time.realtimeSinceStartup;
+        if (_trimStillWaiting && now >= _trimStillDeadline)
+        {
+            // No frame event arrived for the seek: show whatever the paused player has.
+            _trimStillWaiting = false;
+            _videoPlayer.RemoveFrameReadyEventHandler(TrimStillFrameReady);
+            _videoPlayer.ShowCurrentFrame();
+        }
+        if (_trimStillPending is not { } songMs || now < _trimNextSeekAt || !_videoPlayer.PlayerIsPrepared ||
+            !VideoPathsEqual(_videoPlayer.Url, preview.ParentPath)) return;
+        _trimStillPending = null;
+        _trimNextSeekAt = now + 0.1f;
+        SelectTrimPreviewPiece(preview, songMs);
+        var seconds = songMs / 1000 * (_videoConfig?.PlaybackSpeed ?? 1f) + preview.Pieces[_trimPreviewPiece].OffsetMs / 1000;
+        var duration = _videoPlayer.VideoDuration;
+        _videoPlayer.RemoveFrameReadyEventHandler(TrimStillFrameReady);
+        _trimStillWaiting = false;
+        _videoPlayer.Pause();
+        if (seconds < 0 || duration <= 0 || seconds >= duration)
+        {
+            // Before the video starts or after it ends: black.
+            _videoPlayer.HideKeepLoaded();
+            return;
+        }
+        _videoPlayer.AddFrameReadyEventHandler(TrimStillFrameReady);
+        _trimStillWaiting = true;
+        _trimStillDeadline = now + 0.6f;
+        _videoPlayer.PlayerTime = seconds;
+    }
+
+    private void TrimStillFrameReady(VideoPlayer player, long frame)
+    {
+        _videoPlayer.RemoveFrameReadyEventHandler(TrimStillFrameReady);
+        _trimStillWaiting = false;
+        if (_trimPreview != null && !_trimSongStarted && !IsPreviewPlaying) _videoPlayer.ShowCurrentFrame();
+    }
+
+    private void ClearTrimStill()
+    {
+        // _trimNextSeekAt stays: the seek throttle also holds when a plan edit replaces the session.
+        _trimStillPending = null;
+        _trimStillWaiting = false;
+        _videoPlayer.RemoveFrameReadyEventHandler(TrimStillFrameReady);
+    }
+
+    private void SelectTrimPreviewPiece(TrimPreview preview, double timeMs)
+    {
+        var index = _trimPreviewPiece;
+        while (index > 0 && preview.Pieces[index].SongStartMs > timeMs) index--;
+        while (index + 1 < preview.Pieces.Count && preview.Pieces[index + 1].SongStartMs <= timeMs) index++;
+        _trimPreviewPiece = index;
+    }
+
+    internal void StopTrimPreview(bool reprepare = true) => EndTrimPreview(stopMusic: true, reprepare);
+
+    private void EndTrimPreview(bool stopMusic, bool reprepare)
+    {
+        if (_trimPreview is not { } preview) return;
+        var lastMs = TrimSongMsNow();
+        _trimPreview = null;
+        _trimPreviewPiece = 0;
+        _trimSongStarted = false;
+        _trimClockSource = null;
+        ClearTrimStill();
+        StopPreview(stopMusic);
+        StopAndUnloadVideo();
+        if (reprepare && _selectionService.Current is { ResolvedPath: not null } current &&
+            _activeScene == Scene.Menu)
+            PrepareVideo(current);
+        TrimPreviewEnded?.Invoke(preview, lastMs);
+    }
+
     public async Task StartPreview(float? songStartTime = null)
     {
         if (_videoConfig == null || _currentLevel == null)
@@ -1974,7 +2286,7 @@ public class PlaybackManager : MonoBehaviour, IDisposable
 
             // Start the preview at the point the video kicks in
             var startTime = 0f;
-            if (_videoConfig.offset < 0) startTime = -_videoConfig.GetOffsetInSec() / _videoConfig.PlaybackSpeed;
+            if (PlaybackOffset < 0) startTime = -PlaybackOffset / _videoConfig.PlaybackSpeed;
             if (songStartTime != null) startTime = Math.Max(0f, songStartTime.Value);
 
             if (_songPreviewPlayer == null)
@@ -1985,16 +2297,26 @@ public class PlaybackManager : MonoBehaviour, IDisposable
 
             try
             {
-                _loggingService.Debug($"Preview start time: {startTime}, offset: {_videoConfig.GetOffsetInSec()}");
+                _loggingService.Debug($"Preview start time: {startTime}, offset: {PlaybackOffset}");
                 var audioClip = await VideoLoader.GetAudioClipForLevel(_currentLevel);
                 // Stopped (or stopped and restarted) while the clip loaded: that newer call owns the preview now
                 if (generation != _previewGeneration || !ReferenceEquals(_videoConfig, video) ||
                     selectionGeneration != video.SelectionGeneration) return;
+                // The game returns to the menu music about 2 s before the duration passed here. A trim session has its
+                // own stop time, so it asks for longer and reaches the song's end.
                 if (audioClip != null)
                     _songPreviewPlayer.CrossfadeTo(audioClip, -5f, startTime,
-                        _currentLevel.songDuration, null);
+                        _currentLevel.songDuration + (_trimPreview != null ? 5f : 0f), null);
                 else
+                {
                     _loggingService.Error("AudioClip for level failed to load");
+                    if (_trimPreview != null)
+                    {
+                        StopTrimPreview();
+                        TrimPreviewError?.Invoke("The map's song couldn't be loaded for preview.");
+                        return;
+                    }
+                }
             }
             catch (Exception e)
             {
@@ -2015,7 +2337,7 @@ public class PlaybackManager : MonoBehaviour, IDisposable
 
     private void StartSongPreview()
     {
-        if (!_config.TheaterActive || _videoConfig is not { IsPlayable: true }) return;
+        if (!_config.TheaterActive || !PlaybackReady || _trimPreview != null) return;
 
         if (_previewWaitingForPreviewPlayer || _previewWaitingForVideoPlayer || IsPreviewPlaying) return;
 
@@ -2036,6 +2358,11 @@ public class PlaybackManager : MonoBehaviour, IDisposable
 
     public void StopPreview(bool stopPreviewMusic)
     {
+        if (_trimPreview != null)
+        {
+            EndTrimPreview(stopPreviewMusic, reprepare: true);
+            return;
+        }
         CancelResyncAudioPause();
         _lateStartPending = false;
         CancelStartSync();
@@ -2087,7 +2414,7 @@ public class PlaybackManager : MonoBehaviour, IDisposable
             time = _activeAudioSource.time;
 
         var speed = _videoConfig.PlaybackSpeed;
-        return time * speed + _videoConfig.offset / 1000f;
+        return time * speed + PlaybackOffset;
     }
 
     public VideoConfig? GetVideoConfig()

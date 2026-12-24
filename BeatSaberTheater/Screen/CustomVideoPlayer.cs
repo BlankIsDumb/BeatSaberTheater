@@ -339,6 +339,13 @@ public class CustomVideoPlayer : MonoBehaviour
         _player.frameReady -= FirstFrameReady;
     }
 
+    // Shows the paused player's current frame, as FirstFrameReady does for a started one: the trim view's still frames.
+    public void ShowCurrentFrame()
+    {
+        FadeIn();
+        _screenManager.SetAspectRatio(GetVideoAspectRatio());
+    }
+
     // Re-applies the brightness setting at the current fade value, e.g. while a slider is being dragged
     public void RefreshBrightness()
     {

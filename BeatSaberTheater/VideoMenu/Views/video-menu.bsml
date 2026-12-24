@@ -49,6 +49,8 @@
                           text='Author Name'></text>
                     <text id='video-duration' font-size='3' align='Left' overflow-mode='Ellipsis' text='4:20'></text>
                     <text id='video-status' align='Left' color='red' text='Not downloaded'></text>
+                    <text id='trim-badge' color='#BE82FF' font-size='2.8' align='Left' word-wrapping='false' active='false'/>
+                    <button id='trim-remove-status' text='Remove trim' font-size='2.8' active='false' on-click='on-trim-remove'/>
                     <button id='delete-video-button' text='Delete Video' hover-hint=' ' on-click='on-delete-video-action'/>
                 </vertical>
             </horizontal>
@@ -103,6 +105,7 @@
                             on-click='on-preview-action'/>
                     <button id='auto-sync-button' text='Auto sync' on-click='on-auto-sync-action'
                             hover-hint="Finds the offset by matching the video's sound to the song."/>
+                    <button id='trim-button' text='Trim' active='false' hover-hint='Trim video' on-click='on-trim'/>
                     <button id='revert-offset-button' text='Revert sync' on-click='on-revert-offset-action'
                             hover-hint='Go back to the offset and speed this video had before you changed them.'/>
                 </horizontal>
@@ -232,7 +235,168 @@
         </modal>
     </bg>
 
-    <!-- Ranges must match Settings/DisplaySettings.cs. -->
+    <!-- The trim editor. Same container setup as display-settings-view. Every row is at most 100 units wide, and the
+         rows add up to about 56 units (3.5 + 16 + 4 x 6 + 3 + 6, plus 7 gaps of 0.5). The two timeline tracks
+         (TrimTrack, 86 x 6 each) are added in code to trim-song-row and trim-video-row. -->
+    <bg id='trim-view' active='false'>
+        <vertical id='trim-layout' child-expand-height='false' spacing='0.5' vertical-fit='PreferredSize' pad-top='-3'
+                  align='top' preferred-width='100'>
+            <!-- BSML's text tag has no LayoutElement for preferred-width: VideoMenuUI.Trim sets the text widths. -->
+            <text id='trim-status' align='Center' font-size='3' word-wrapping='false' overflow-mode='Ellipsis' text=' '/>
+            <vertical id='trim-timeline' preferred-width='99' preferred-height='16' spacing='0' child-expand-height='false'
+                      vertical-fit='PreferredSize'>
+                <horizontal id='trim-song-row' preferred-width='99' preferred-height='6' spacing='1'
+                            horizontal-fit='PreferredSize' child-expand-width='false' child-align='MiddleLeft'>
+                    <vertical preferred-width='12' preferred-height='6'>
+                        <text text='Song' font-size='3' align='Right'/>
+                    </vertical>
+                </horizontal>
+                <horizontal preferred-width='99' preferred-height='2' spacing='1' horizontal-fit='PreferredSize'
+                            child-expand-width='false' child-align='MiddleLeft'>
+                    <vertical preferred-width='12' preferred-height='2'/>
+                    <horizontal preferred-width='86' preferred-height='2' spacing='0' child-expand-width='true'
+                                child-control-width='true'>
+                        <text text='0:00' font-size='2.4' color='#A0A8B4' align='Left'/>
+                        <text id='trim-song-length' font-size='2.4' color='#A0A8B4' align='Right' text=' '/>
+                    </horizontal>
+                </horizontal>
+                <horizontal id='trim-video-row' preferred-width='99' preferred-height='6' spacing='1'
+                            horizontal-fit='PreferredSize' child-expand-width='false' child-align='MiddleLeft'>
+                    <vertical preferred-width='12' preferred-height='6'>
+                        <text text='Video' font-size='3' align='Right'/>
+                    </vertical>
+                </horizontal>
+                <horizontal preferred-width='99' preferred-height='2' spacing='1' horizontal-fit='PreferredSize'
+                            child-expand-width='false' child-align='MiddleLeft'>
+                    <vertical preferred-width='12' preferred-height='2'/>
+                    <horizontal preferred-width='86' preferred-height='2' spacing='0' child-expand-width='true'
+                                child-control-width='true'>
+                        <text text='0:00' font-size='2.4' color='#A0A8B4' align='Left'/>
+                        <text id='trim-video-length' font-size='2.4' color='#A0A8B4' align='Right' text=' '/>
+                    </horizontal>
+                </horizontal>
+            </vertical>
+            <horizontal horizontal-fit='PreferredSize' align='Center' spacing='1' child-expand-width='false'
+                        child-align='MiddleCenter' preferred-height='6'>
+                <button id='trim-back5' text='&lt;&lt; 5s' font-size='3' pref-width='12' pref-height='6'
+                        hover-hint='Moves the playhead back 5 seconds.' on-click='on-trim-back5'/>
+                <button id='trim-play' text='Play' font-size='3' pref-width='14' pref-height='6'
+                        hover-hint='Plays from the playhead with the cuts applied, until you press Pause.' on-click='on-trim-play'/>
+                <button id='trim-forward5' text='5s &gt;&gt;' font-size='3' pref-width='12' pref-height='6'
+                        hover-hint='Moves the playhead forward 5 seconds.' on-click='on-trim-forward5'/>
+                <button id='trim-go-cut' text='Go to cut' font-size='3' pref-width='16' pref-height='6'
+                        hover-hint='Plays from 5 seconds before the selected cut.' on-click='on-trim-go-cut'/>
+                <text id='trim-time' font-size='3.4' color='#F0C85A' align='Center' text=' '/>
+            </horizontal>
+            <horizontal horizontal-fit='PreferredSize' align='Center' spacing='1' child-expand-width='false'
+                        child-align='MiddleCenter' preferred-height='6'>
+                <button id='trim-prev' text='&lt;' font-size='3' pref-width='6' pref-height='6' on-click='on-trim-prev'/>
+                <text id='trim-cut-description' align='Center' font-size='3' word-wrapping='false'
+                      overflow-mode='Ellipsis' text=' '/>
+                <button id='trim-next' text='&gt;' font-size='3' pref-width='6' pref-height='6' on-click='on-trim-next'/>
+            </horizontal>
+            <horizontal id='trim-nudge-row' horizontal-fit='PreferredSize' align='Center' spacing='1'
+                        child-expand-width='false' child-align='MiddleCenter' preferred-height='6'>
+                <horizontal horizontal-fit='PreferredSize' spacing='0' child-expand-width='false'>
+                    <button id='trim-mode-cut' text='Cut' font-size='3' pref-width='9' pref-height='6'
+                            hover-hint='The steps move the cut (song time).' on-click='on-trim-mode-cut'/>
+                    <button id='trim-mode-jump' text='Jump' font-size='3' pref-width='9' pref-height='6'
+                            hover-hint='The steps move where the video continues after the cut (video time).'
+                            on-click='on-trim-mode-jump'/>
+                </horizontal>
+                <button text='-10s' font-size='3' pref-width='7' pref-height='6' on-click='on-trim-nudge-0'/>
+                <button text='-1s' font-size='3' pref-width='7' pref-height='6' on-click='on-trim-nudge-1'/>
+                <button text='-0.1' font-size='3' pref-width='7' pref-height='6' on-click='on-trim-nudge-2'/>
+                <button text='-0.02' font-size='3' pref-width='7' pref-height='6' on-click='on-trim-nudge-3'/>
+                <text id='trim-nudge-value' text='—' align='Center' font-size='3.4'/>
+                <button text='+0.02' font-size='3' pref-width='7' pref-height='6' on-click='on-trim-nudge-4'/>
+                <button text='+0.1' font-size='3' pref-width='7' pref-height='6' on-click='on-trim-nudge-5'/>
+                <button text='+1s' font-size='3' pref-width='7' pref-height='6' on-click='on-trim-nudge-6'/>
+                <button text='+10s' font-size='3' pref-width='7' pref-height='6' on-click='on-trim-nudge-7'/>
+            </horizontal>
+            <horizontal horizontal-fit='PreferredSize' align='Center' spacing='1' child-expand-width='false'
+                        child-align='MiddleCenter' preferred-height='6'>
+                <button id='trim-auto' text='Auto' font-size='3' pref-width='12' pref-height='6'
+                        hover-hint='Find cuts by matching audio' on-click='on-trim-auto'/>
+                <button id='trim-results' text='Auto results' font-size='3' pref-width='18' pref-height='6'
+                        hover-hint="Shows the plans Auto's last run found." on-click='on-trim-results'/>
+                <button id='trim-align' text='Align' font-size='3' pref-width='12' pref-height='6'
+                        hover-hint="Matches the selected cut's jump and position to the song's audio." on-click='on-trim-align'/>
+                <button id='trim-add' text='Add cut' font-size='3' pref-width='14' pref-height='6'
+                        hover-hint='Adds a cut at the playhead.' on-click='on-trim-add'/>
+                <button id='trim-delete' text='Delete cut' font-size='3' pref-width='16' pref-height='6' on-click='on-trim-delete'/>
+                <button id='trim-reset' text='Reset' font-size='3' pref-width='12' pref-height='6' on-click='on-trim-reset'/>
+            </horizontal>
+            <text id='trim-hint' align='Center' font-size='2.8' word-wrapping='false' overflow-mode='Ellipsis' text=' '/>
+            <horizontal horizontal-fit='PreferredSize' align='Center' spacing='2' child-expand-width='false'
+                        child-align='MiddleCenter' preferred-height='6'>
+                <button text='Cancel' font-size='3' pref-width='16' pref-height='6' on-click='on-trim-back'/>
+                <button id='trim-remove' text='Remove trim' font-size='3' pref-width='22' pref-height='6' on-click='on-trim-remove'/>
+                <button id='trim-confirm' text='Confirm' font-size='3' pref-width='18' pref-height='6' on-click='on-trim-confirm'/>
+            </horizontal>
+        </vertical>
+    </bg>
+    <!-- Auto's ranked plans. At the root, because video-details is hidden while the trim view is open. -->
+    <modal id='trim-plans-modal' show-event='show-trim-plans' hide-event='hide-trim-plans' click-off-closes='false'
+           move-to-center='true' size-delta-x='112' size-delta-y='60'>
+        <vertical pad='3' spacing='1' child-expand-height='false' child-control-height='true'
+                  vertical-fit='PreferredSize' preferred-width='112'>
+            <text id='trim-plans-title' font-size='4.5' align='Center' text='Auto found 2 plans'/>
+            <text id='trim-plans-subtitle' font-size='3' align='Center' word-wrapping='true' text=' '/>
+            <vertical spacing='1' child-expand-height='false' vertical-fit='PreferredSize'>
+                <horizontal id='trim-plan-row-0' preferred-width='106' horizontal-fit='PreferredSize' spacing='1'
+                            child-expand-width='false' child-align='MiddleLeft'>
+                    <vertical preferred-width='58' spacing='0' child-expand-height='false' vertical-fit='PreferredSize'>
+                        <text id='trim-plan-main-0' font-size='3.4' align='Left' text=' '/>
+                        <text id='trim-plan-note-0' font-size='2.6' align='Left' color='#A0A8B4' text=' '/>
+                    </vertical>
+                    <vertical preferred-width='18' spacing='0' child-expand-height='false' vertical-fit='PreferredSize'>
+                        <text id='trim-plan-tag-0' font-size='3' align='Left' text=' '/>
+                        <text id='trim-plan-match-0' font-size='2.6' align='Left' color='#A0A8B4' text=' '/>
+                    </vertical>
+                    <button id='trim-plan-try-0' text='Try' font-size='3' pref-width='13' on-click='on-trim-plan-try-0'/>
+                    <button id='trim-plan-apply-0' text='Apply' font-size='3' pref-width='13' on-click='on-trim-plan-apply-0'/>
+                </horizontal>
+                <horizontal id='trim-plan-row-1' preferred-width='106' horizontal-fit='PreferredSize' spacing='1'
+                            child-expand-width='false' child-align='MiddleLeft'>
+                    <vertical preferred-width='58' spacing='0' child-expand-height='false' vertical-fit='PreferredSize'>
+                        <text id='trim-plan-main-1' font-size='3.4' align='Left' text=' '/>
+                        <text id='trim-plan-note-1' font-size='2.6' align='Left' color='#A0A8B4' text=' '/>
+                    </vertical>
+                    <vertical preferred-width='18' spacing='0' child-expand-height='false' vertical-fit='PreferredSize'>
+                        <text id='trim-plan-tag-1' font-size='3' align='Left' text=' '/>
+                        <text id='trim-plan-match-1' font-size='2.6' align='Left' color='#A0A8B4' text=' '/>
+                    </vertical>
+                    <button id='trim-plan-try-1' text='Try' font-size='3' pref-width='13' on-click='on-trim-plan-try-1'/>
+                    <button id='trim-plan-apply-1' text='Apply' font-size='3' pref-width='13' on-click='on-trim-plan-apply-1'/>
+                </horizontal>
+                <horizontal id='trim-plan-row-2' preferred-width='106' horizontal-fit='PreferredSize' spacing='1'
+                            child-expand-width='false' child-align='MiddleLeft'>
+                    <vertical preferred-width='58' spacing='0' child-expand-height='false' vertical-fit='PreferredSize'>
+                        <text id='trim-plan-main-2' font-size='3.4' align='Left' text=' '/>
+                        <text id='trim-plan-note-2' font-size='2.6' align='Left' color='#A0A8B4' text=' '/>
+                    </vertical>
+                    <vertical preferred-width='18' spacing='0' child-expand-height='false' vertical-fit='PreferredSize'>
+                        <text id='trim-plan-tag-2' font-size='3' align='Left' text=' '/>
+                        <text id='trim-plan-match-2' font-size='2.6' align='Left' color='#A0A8B4' text=' '/>
+                    </vertical>
+                    <button id='trim-plan-try-2' text='Try' font-size='3' pref-width='13' on-click='on-trim-plan-try-2'/>
+                    <button id='trim-plan-apply-2' text='Apply' font-size='3' pref-width='13' on-click='on-trim-plan-apply-2'/>
+                </horizontal>
+            </vertical>
+            <button text='Close' on-click='on-trim-plans-close'/>
+        </vertical>
+    </modal>
+    <modal id='trim-modal' show-event='show-trim-modal' hide-event='hide-trim-modal'
+           click-off-closes='false' move-to-center='true' size-delta-x='104' size-delta-y='36'>
+        <vertical align='Center' child-expand-height='false' spacing='2'>
+            <text id='trim-modal-text' text=' ' align='Center' font-size='3.6' word-wrapping='true' preferred-width='95'/>
+            <horizontal align='Center' child-expand-width='false' horizontal-fit='PreferredSize' spacing='2'>
+                <button id='trim-modal-primary' text='Download' on-click='on-trim-modal-primary'/>
+                <button id='trim-modal-cancel' text='Cancel' on-click='on-trim-modal-cancel'/>
+            </horizontal>
+        </vertical>
+    </modal>
     <bg id='display-settings-view' active='false'>
         <vertical child-expand-height='false' spacing='1' vertical-fit='PreferredSize' pad-top='-3' align='top'>
             <text text='Display settings' font-size='5' align='Center' italics='true'/>

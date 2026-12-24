@@ -24,21 +24,25 @@ namespace BeatSaberTheater.Library;
 
 internal static class LibraryMutationGate
 {
-    internal enum Kind { Import, LibraryDelete }
+    internal enum Kind { Import, LibraryDelete, Trim }
 
     private static readonly object Sync = new();
     private static bool _importing;
     private static int _deleting;
+    private static bool _trimming;
+    internal const string TrimmingNote = "A video is being trimmed.";
+    internal static bool Trimming { get { lock (Sync) return _trimming; } }
 
-    internal static bool Busy { get { lock (Sync) return _importing || _deleting != 0; } }
+    internal static bool Busy { get { lock (Sync) return _importing || _trimming || _deleting != 0; } }
     internal static bool Importing { get { lock (Sync) return _importing; } }
 
     internal static bool TryEnter(Kind kind)
     {
         lock (Sync)
         {
-            if (_importing || (kind == Kind.Import && _deleting != 0)) return false;
+            if (_importing || _trimming || (kind != Kind.LibraryDelete && _deleting != 0)) return false;
             if (kind == Kind.Import) _importing = true;
+            else if (kind == Kind.Trim) _trimming = true;
             else _deleting++;
             return true;
         }
@@ -49,6 +53,7 @@ internal static class LibraryMutationGate
         lock (Sync)
         {
             if (kind == Kind.Import) _importing = false;
+            else if (kind == Kind.Trim) _trimming = false;
             else _deleting--;
         }
     }
@@ -274,7 +279,7 @@ internal sealed class LegacyImport : IInitializable, IDisposable
         InvalidateScan();
         var songEpoch = SongEpoch;
         if (!SongsReady) { Refuse("scan", SongsLoading); return; }
-        if (LibraryMutationGate.Busy) { Refuse("scan", Finishing); return; }
+        if (LibraryMutationGate.Busy) { Refuse("scan", LibraryMutationGate.Trimming ? LibraryMutationGate.TrimmingNote : Finishing); return; }
 
         var generation = ++_generation;
         var stopwatch = Stopwatch.StartNew();
@@ -323,7 +328,7 @@ internal sealed class LegacyImport : IInitializable, IDisposable
             scan.Generation != scanGeneration || scan.SongEpoch != songEpoch)
             return Refuse("import", ResultsChanged);
 
-        if (!LibraryMutationGate.TryEnter(LibraryMutationGate.Kind.Import)) return Refuse("import", Finishing);
+        if (!LibraryMutationGate.TryEnter(LibraryMutationGate.Kind.Import)) return Refuse("import", LibraryMutationGate.Trimming ? LibraryMutationGate.TrimmingNote : Finishing);
 
         if (scan.StagingLinked)
         {

@@ -12,52 +12,60 @@ internal static class SyncAnalyzer
     {
         return Task.Run(async () =>
         {
-            if (playbackSpeed <= 0 || float.IsNaN(playbackSpeed) || float.IsInfinity(playbackSpeed))
-                throw new SyncException("Playback speed must be a finite, positive number.");
-
-            var total = Stopwatch.StartNew();
-            var stage = Stopwatch.StartNew();
-            var audio = await Task.WhenAll(
-                AudioDecoder.DecodeAsync(ffmpegPath, songPath, token),
-                AudioDecoder.DecodeAsync(ffmpegPath, videoPath, token)).ConfigureAwait(false);
-            var result = new SyncResult
-            {
-                SongSeconds = (double)audio[0].Length / SyncSettings.SampleRate,
-                VideoSeconds = (double)audio[1].Length / SyncSettings.SampleRate,
-                PlaybackSpeed = playbackSpeed,
-                DecodeMs = stage.ElapsedMilliseconds
-            };
-
-            token.ThrowIfCancellationRequested();
-            stage.Restart();
-            var envelopes = await Task.WhenAll(
-                Task.Run(() => OnsetEnvelope.Compute(audio[0], token), token),
-                Task.Run(() => OnsetEnvelope.Compute(audio[1], token), token)).ConfigureAwait(false);
-            var song = envelopes[0];
-            var video = ResampleVideo(envelopes[1], playbackSpeed, token);
-            result.EnvelopeMs = stage.ElapsedMilliseconds;
-
-            token.ThrowIfCancellationRequested();
-            stage.Restart();
-            var songSquares = PrefixSquares(song, token);
-            var correlation = new Correlation(song.Length, video, token);
-            var minOverlap = Math.Min(SyncSettings.MinOverlapSeconds * SyncSettings.FramesPerSecond,
-                SyncSettings.MinOverlapFraction * Math.Min(song.Length, video.Length));
-            var scores = correlation.Score(song, songSquares, 0, song.Length, minOverlap, token);
-            var bestIndex = AddCandidates(result, scores, song.Length - 1, token);
-            result.CorrelationMs = stage.ElapsedMilliseconds;
-
-            token.ThrowIfCancellationRequested();
-            stage.Restart();
-            var bestLag = bestIndex - (song.Length - 1);
-            AnalyzeSlices(result, song, songSquares, correlation, bestIndex >= 0, bestLag, token);
-            result.SliceMs = stage.ElapsedMilliseconds;
-
-            result.Confidence = GetConfidence(result);
-            result.TotalMs = total.ElapsedMilliseconds;
-            token.ThrowIfCancellationRequested();
-            return result;
+            return (await AnalyzeEnvelopesAsync(ffmpegPath, songPath, videoPath, playbackSpeed, token)
+                .ConfigureAwait(false)).Result;
         }, token);
+    }
+
+    internal static async Task<(SyncResult Result, float[] Song, float[] Video)> AnalyzeEnvelopesAsync(
+        string ffmpegPath, string songPath, string videoPath, float playbackSpeed, CancellationToken token,
+        Action<SyncSlice, float[], int>? capture = null)
+    {
+        if (playbackSpeed <= 0 || float.IsNaN(playbackSpeed) || float.IsInfinity(playbackSpeed))
+            throw new SyncException("Playback speed must be a finite, positive number.");
+
+        var total = Stopwatch.StartNew();
+        var stage = Stopwatch.StartNew();
+        var audio = await Task.WhenAll(
+            AudioDecoder.DecodeAsync(ffmpegPath, songPath, token),
+            AudioDecoder.DecodeAsync(ffmpegPath, videoPath, token)).ConfigureAwait(false);
+        var result = new SyncResult
+        {
+            SongSeconds = (double)audio[0].Length / SyncSettings.SampleRate,
+            VideoSeconds = (double)audio[1].Length / SyncSettings.SampleRate,
+            PlaybackSpeed = playbackSpeed,
+            DecodeMs = stage.ElapsedMilliseconds
+        };
+
+        token.ThrowIfCancellationRequested();
+        stage.Restart();
+        var envelopes = await Task.WhenAll(
+            Task.Run(() => OnsetEnvelope.Compute(audio[0], token), token),
+            Task.Run(() => OnsetEnvelope.Compute(audio[1], token), token)).ConfigureAwait(false);
+        var song = envelopes[0];
+        var video = ResampleVideo(envelopes[1], playbackSpeed, token);
+        result.EnvelopeMs = stage.ElapsedMilliseconds;
+
+        token.ThrowIfCancellationRequested();
+        stage.Restart();
+        var songSquares = PrefixSquares(song, token);
+        var correlation = new Correlation(song.Length, video, token);
+        var minOverlap = Math.Min(SyncSettings.MinOverlapSeconds * SyncSettings.FramesPerSecond,
+            SyncSettings.MinOverlapFraction * Math.Min(song.Length, video.Length));
+        var scores = correlation.Score(song, songSquares, 0, song.Length, minOverlap, token);
+        var bestIndex = AddCandidates(result, scores, song.Length - 1, token);
+        result.CorrelationMs = stage.ElapsedMilliseconds;
+
+        token.ThrowIfCancellationRequested();
+        stage.Restart();
+        var bestLag = bestIndex - (song.Length - 1);
+        AnalyzeSlices(result, song, songSquares, correlation, bestIndex >= 0, bestLag, token, capture);
+        result.SliceMs = stage.ElapsedMilliseconds;
+
+        result.Confidence = GetConfidence(result);
+        result.TotalMs = total.ElapsedMilliseconds;
+        token.ThrowIfCancellationRequested();
+        return (result, song, video);
     }
 
     private static float[] ResampleVideo(float[] video, float speed, CancellationToken token)
@@ -83,7 +91,7 @@ internal static class SyncAnalyzer
         return resampled;
     }
 
-    private static double[] PrefixSquares(float[] values, CancellationToken token)
+    internal static double[] PrefixSquares(float[] values, CancellationToken token)
     {
         var squares = new double[values.Length + 1];
         for (var i = 0; i < values.Length; i++)
@@ -144,7 +152,7 @@ internal static class SyncAnalyzer
         return runnerUp;
     }
 
-    private static int FindBest(float[] scores, bool[]? suppressed, CancellationToken token)
+    internal static int FindBest(float[] scores, bool[]? suppressed, CancellationToken token)
     {
         var peak = -1;
         var best = float.NegativeInfinity;
@@ -161,7 +169,7 @@ internal static class SyncAnalyzer
         return peak;
     }
 
-    private static double Refine(float[] scores, int peak)
+    internal static double Refine(float[] scores, int peak)
     {
         if (peak == 0 || peak == scores.Length - 1)
             return peak;
@@ -176,24 +184,26 @@ internal static class SyncAnalyzer
         return peak + 0.5 * (before - after) / (before - 2 * center + after);
     }
 
-    private static double ToOffsetMs(double lag, float speed)
+    internal static double ToOffsetMs(double lag, float speed)
     {
         // Lag is measured on the song axis, while the offset is measured on the video axis.
         return speed * lag * (1000.0 / SyncSettings.FramesPerSecond);
     }
 
     private static void AnalyzeSlices(SyncResult result, float[] song, double[] songSquares,
-        Correlation correlation, bool hasGlobalPeak, int bestLag, CancellationToken token)
+        Correlation correlation, bool hasGlobalPeak, int bestLag, CancellationToken token,
+        Action<SyncSlice, float[], int>? capture)
     {
         var sliceFrames = (int)(SyncSettings.SliceSeconds * SyncSettings.FramesPerSecond);
         var minimumFrames = sliceFrames / 2;
         var valid = 0;
         var agreeing = 0;
-        for (var start = 0; start < song.Length; start += sliceFrames)
+        var hop = capture == null ? sliceFrames : sliceFrames / 2;
+        for (var start = 0; start < song.Length; start += hop)
         {
             token.ThrowIfCancellationRequested();
             var length = Math.Min(sliceFrames, song.Length - start);
-            if (length < minimumFrames)
+            if (length < (capture == null ? minimumFrames : sliceFrames))
                 break;
 
             var slice = new SyncSlice
@@ -234,6 +244,7 @@ internal static class SyncAnalyzer
                 if (exact) result.ExactSlices++;
                 slice.Agrees = exact || slice.GlobalScore >= SyncSettings.SliceConsistentRatio * slice.Score;
             }
+            capture?.Invoke(slice, scores, zeroLagIndex);
             valid++;
             if (slice.Agrees)
             {
@@ -246,7 +257,7 @@ internal static class SyncAnalyzer
     }
 
     // Best score within +-radius of an index, or NaN if none of those lags has enough overlap
-    private static float ScoreNear(float[] scores, long index, int radius)
+    internal static float ScoreNear(float[] scores, long index, int radius)
     {
         var best = float.NaN;
         for (var i = Math.Max(0, index - radius); i <= Math.Min(scores.Length - 1, index + radius); i++)
@@ -282,7 +293,7 @@ internal static class SyncAnalyzer
         return SyncConfidence.Unsure;
     }
 
-    private sealed class Correlation
+    internal sealed class Correlation
     {
         private readonly Fft _fft;
         private readonly int _videoLength;

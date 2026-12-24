@@ -240,21 +240,27 @@ public partial class VideoMenuUI
         {
             if (_libraryFilterUnused && !snapshot.UnusedKeys.Contains(asset.Key)) continue;
             var title = TheaterFileHelpers.FilterEmoji(asset.Title ?? "Untitled Video");
-            var author = TheaterFileHelpers.FilterEmoji(asset.Author ?? "Unknown author");
+            // The subtext is rich text (EnsureRichTextRows), so keep the author literal.
+            var author = System.Text.RegularExpressions.Regex.Replace(
+                TheaterFileHelpers.FilterEmoji(asset.Author ?? "Unknown author"), "</noparse>", "",
+                System.Text.RegularExpressions.RegexOptions.IgnoreCase | System.Text.RegularExpressions.RegexOptions.CultureInvariant);
             var formats = string.Join(", ", asset.Media.Select(file =>
                 $"{ShortFormatName(file.Format)} {LibrarySize(file.Size)}"));
             var count = LibraryUsers(asset.Key).Count;
             var usage = count == 0 ? "no known maps" : $"used by {count} {MapNoun(count)}";
             var date = asset.NewestUtc.ToLocalTime();
             var dateText = date.ToString(date.Year == year ? "d MMM" : "d MMM yyyy", CultureInfo.InvariantCulture);
-            var cell = new CustomListTableData.CustomCellInfo(
-                $"[{TheaterFileHelpers.SecondsToString(asset.Duration ?? 0)}] {title}",
-                $"{author}   |   {formats}   |   {usage}   |   {dateText}");
+            var length = TheaterFileHelpers.SecondsToString(asset.Duration ?? 0);
+            var cut = asset.Trim is { } trim ? $"   |   <color=#BE82FF>CUT {length}" +
+                (trim.OriginalDurationMs is { } original ? $" of {TrimTime(original)}" : "") + "</color>" : "";
+            var cell = new CustomListTableData.CustomCellInfo($"[{length}] {title}",
+                $"<noparse>{author}</noparse>   |   {formats}{cut}   |   {usage}   |   {dateText}");
             if (_libraryThumbs.TryGetValue(asset.Key, out var icon)) cell.Icon = icon;
             _libraryRows.Add(asset);
             _libraryList.Data.Add(cell);
         }
 
+        EnsureRichTextRows(_libraryList);
         _libraryList.TableView.ReloadData();
         _libraryUsedBy.text = "";
         RefreshLibraryActionButtons();
@@ -342,7 +348,12 @@ public partial class VideoMenuUI
             var names = LibraryUsers(asset.Key);
             var text = names.Count == 0 ? "No known installed map uses this video." :
                 $"Used by: {LibraryUserNames(names)}";
-            if (!asset.Media.Any(file => file.Format == _config.Format))
+            if (asset.Trim != null)
+            {
+                text = "Made from the original video.\r\n" + text;
+                if (_config.Format != VideoFormats.Format.Mp4) text += "\r\nTrimmed videos need the MP4 format.";
+            }
+            else if (!asset.Media.Any(file => file.Format == _config.Format))
                 text += $"\r\nNot downloaded as {VideoFormats.ToName(_config.Format)} yet. Using it starts a download.";
             _libraryUsedBy.text = text;
         }

@@ -1,6 +1,7 @@
 ﻿using System;
 using System.Linq;
 using BeatSaberTheater.Sync;
+using BeatSaberTheater.Sync.Trim;
 
 namespace SyncHarness;
 
@@ -23,6 +24,32 @@ internal static class Report
                 $"{slice.Agrees,7} {offset,12} {score,8} {global,10}");
         }
         Console.WriteLine(Timings(result));
+    }
+
+    public static void PrintTrim(AutoTrimResult result)
+    {
+        PrintAnalysis(result.Analysis);
+        Console.WriteLine($"Auto trim {result.Confidence}, {result.Cuts.Count} cuts, {result.TotalMs} ms");
+        foreach (var (offset, slices) in result.Alignments) Console.WriteLine($"Alignment {offset:F2} ms / {slices} slices");
+        for (var i = 0; i < result.Cuts.Count; i++)
+        {
+            var (time, score, plateau) = result.Cuts[i];
+            var bounds = i < result.SearchBounds.Count ? $" / search {result.SearchBounds[i].LowMs / 1000:F2}–{result.SearchBounds[i].HighMs / 1000:F2} s" : "";
+            var shared = i < result.Shared.Count && result.Shared[i] is { } span
+                ? $" / shared {span.StartMs / 1000:F2}–{span.EndMs / 1000:F2} s" : " / shared none";
+            Console.WriteLine($"Cut {time:F0} ms / score {score:F4} / plateau {plateau:F0} ms{bounds}{shared}");
+        }
+        Console.WriteLine($"Plans: {result.Plans.Count}");
+        for (var rank = 0; rank < result.Plans.Count; rank++)
+        {
+            var plan = result.Plans[rank];
+            var piece = plan.Pieces[plan.ChangedCut];
+            var jump = piece.SongStartMs * result.Analysis.PlaybackSpeed + piece.OffsetMs;
+            var span = plan.SharedStartMs is { } start && plan.SharedEndMs is { } end
+                ? $"{start / 1000:F2}–{end / 1000:F2} s" : "none";
+            Console.WriteLine($"Plan {rank + 1}: cut {plan.ChangedCut} at {piece.SongStartMs / 1000:F2} s -> video " +
+                $"{jump / 1000:F2} s, score {plan.Score:F4}, {plan.Tag}, match {AutoTrim.MatchPercent(plan.Score)}%, span {span}");
+        }
     }
 
     public static void PrintDetails(SyncResult result)

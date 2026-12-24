@@ -6,7 +6,9 @@ using System.Linq;
 using System.Security;
 using System.Text.RegularExpressions;
 using System.Threading;
+using BeatSaberTheater.Sync.Trim;
 using BeatSaberTheater.Util;
+using Newtonsoft.Json.Linq;
 using BeatSaberTheater.Video.Config;
 using Newtonsoft.Json;
 using Format = BeatSaberTheater.Settings.VideoFormats.Format;
@@ -30,14 +32,17 @@ internal sealed class AssetMetadata
     public int Duration { get; }
 }
 
+internal sealed record TrimAsset(string Parent, TrimSpec Spec, long? OriginalDurationMs, string Encoder);
+
 internal enum DeleteOutcome { Deleted, Gone, Partial, Refused }
 
 internal sealed class LibraryAsset
 {
     public LibraryAsset(string key, VideoSource source, string? title, string? author, int? duration,
-        List<(Format Format, long Size, DateTime LastWriteUtc)> media)
+        List<(Format Format, long Size, DateTime LastWriteUtc)> media, TrimAsset? trim = null)
     {
         Key = key;
+        Trim = trim;
         Source = source;
         Title = title;
         Author = author;
@@ -54,6 +59,7 @@ internal sealed class LibraryAsset
     public int? Duration { get; }
     public IReadOnlyList<(Format Format, long Size, DateTime LastWriteUtc)> Media { get; }
     public long TotalSize { get; }
+    public TrimAsset? Trim { get; }
     public DateTime NewestUtc { get; }
 }
 
@@ -69,7 +75,8 @@ internal sealed class AssetLibrary
     private const string ManifestName = "asset.json";
     private static readonly string[] MediaNames = { "video.mp4", "video.vp9.mp4", "video.webm" };
     private static readonly Format[] ManagedFormats = { Format.Mp4, Format.Vp9, Format.Webm };
-    private enum InspectionState { Missing, Unreadable, Mismatch, Verified }
+    // ManifestOnly: a trim folder with a verified manifest and no video.mp4. It's repairable and deletable.
+    private enum InspectionState { Missing, Unreadable, Mismatch, Verified, ManifestOnly }
     private readonly record struct AssetInspection(InspectionState State, LibraryAsset? Asset = null,
         string? Detail = null);
     private readonly ConcurrentDictionary<string, CacheEntry> _cache = new(StringComparer.Ordinal);
@@ -115,6 +122,7 @@ internal sealed class AssetLibrary
         public bool HasMedia => MediaMask != 0;
         public bool Unreadable;
         public ManifestSource? Source;
+        public LibraryAsset? Trim;
     }
 
     public AssetLibrary(LoggingService log)
@@ -130,6 +138,13 @@ internal sealed class AssetLibrary
     {
         mediaMask = 0;
         if (source.AssetKey is not { } key) return AssetFolderState.Absent;
+        var contents = CachedFolder(key);
+        mediaMask = contents.MediaMask;
+        return Classify(source, key, contents);
+    }
+
+    private FolderContents CachedFolder(string key)
+    {
         // Cache the observed identity, so even colliding URL keys are checked against the actual source.
         // Invalidation removes the whole entry. A concurrent first read can only populate the old entry.
         var entry = _cache.GetOrAdd(key, _ => new CacheEntry());
@@ -140,8 +155,47 @@ internal sealed class AssetLibrary
             contents = Interlocked.CompareExchange(ref entry.Contents, observed, null) ?? observed;
         }
 
-        mediaMask = contents.MediaMask;
-        return Classify(source, key, contents);
+        return contents;
+    }
+
+    internal AssetFolderState GetTrimState(VideoSource source, string key, TrimSpec spec)
+    {
+        var contents = CachedFolder(key);
+        if (!contents.Exists) return AssetFolderState.Absent;
+        if (contents.Trim is { Trim: { } trim } asset && SameSource(asset.Source, source) &&
+            TrimRanges.Same(spec.Keep, trim.Spec.Keep))
+        {
+            // A matching manifest without its video, like a parent folder with no media.
+            if (!contents.HasMedia) return AssetFolderState.Empty;
+            if (File.Exists(LibraryPaths.AssetMediaPath(key, Format.Mp4))) return AssetFolderState.Verified;
+        }
+        if (_logged.TryAdd(key, 0)) _log.Warn($"Unverifiable trimmed asset or keep-list collision: {key}");
+        return AssetFolderState.Unverifiable;
+    }
+
+    private static bool SameSource(VideoSource a, VideoSource b) =>
+        a.Kind == b.Kind && a.YouTubeId == b.YouTubeId && a.DownloadUrl == b.DownloadUrl;
+
+    internal AssetFolderState TrimParent(VideoSource source, out string? path)
+    {
+        path = null;
+        var state = GetState(source);
+        if (state == AssetFolderState.Unverifiable) return state;
+        if (!TryGetPresent(source, Format.Mp4, out var candidate)) return AssetFolderState.Absent;
+        try
+        {
+            if (ManagedEntryExists(LibraryPaths.AssetDir(source.AssetKey!), directory: true) &&
+                ManagedEntryExists(candidate) && new FileInfo(candidate).Length > 0)
+            {
+                path = candidate;
+                return AssetFolderState.Verified;
+            }
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or SecurityException)
+        {
+            _log.Debug(e);
+        }
+        return AssetFolderState.Unverifiable;
     }
 
     public bool TryGetPresent(VideoSource source, Format format, out string path) =>
@@ -236,8 +290,120 @@ internal sealed class AssetLibrary
         }
     }
 
-    internal static bool IsAssetKey(string name) =>
+    internal static bool IsAssetKey(string name) => IsParentKey(name) || IsTrimKey(name);
+
+    private static bool IsTrimKey(string name) => name.Length > 18 &&
+        Regex.IsMatch(name.Substring(name.Length - 18), @"\A-t[0-9a-f]{16}\z", RegexOptions.CultureInvariant) &&
+        IsParentKey(name.Substring(0, name.Length - 18));
+
+    private static bool IsParentKey(string name) =>
         YouTubeKey.TryDecode(name, out _) || Regex.IsMatch(name, @"\Aurl-[0-9a-f]{32}\z", RegexOptions.CultureInvariant);
+
+    internal PublishResult PublishTrim(VideoSource source, string key, TrimSpec spec, string stage, long originalMs,
+        int duration, string encoder, AssetMetadata fallback)
+    {
+        lock (KeyLock(key))
+        {
+            var destination = LibraryPaths.AssetDir(key);
+            var existing = InspectTrim(destination, key);
+            var matching = existing.Asset is { Trim: { } trim } asset && SameSource(asset.Source, source) &&
+                TrimRanges.Same(spec.Keep, trim.Spec.Keep);
+            if (matching && existing.State == InspectionState.Verified)
+            {
+                _cache.TryRemove(key, out _);
+                return PublishResult.AlreadyPresent;
+            }
+            var manifestOnly = matching && existing.State == InspectionState.ManifestOnly;
+            if (existing.State != InspectionState.Missing && !manifestOnly) return PublishResult.Refused;
+
+            var parent = Inspect(source.AssetKey!).Asset;
+            var identity = source.Kind == VideoSourceKind.YouTube
+                ? new ManifestSource { Kind = "youtube", Id = source.YouTubeId }
+                : new ManifestSource { Kind = "url", Url = source.DownloadUrl };
+            var manifest = JObject.FromObject(new AssetManifest
+            {
+                Source = identity, Title = parent?.Title ?? fallback.Title, Author = parent?.Author ?? fallback.Author,
+                Duration = duration
+            });
+            var data = JObject.FromObject(spec);
+            data["parent"] = source.AssetKey;
+            data["originalDurationMs"] = originalMs;
+            data["version"] = 1;
+            data["encoder"] = encoder;
+            manifest["trim"] = data;
+            AtomicFile.WriteAllText(Path.Combine(stage, ManifestName), manifest.ToString(Formatting.Indented));
+            if (InspectTrim(stage, key).State != InspectionState.Verified) return PublishResult.Failed;
+            if (manifestOnly)
+            {
+                // Restore the video into the surviving folder, then swap in the staged manifest atomically.
+                try
+                {
+                    File.Move(Path.Combine(stage, "video.mp4"), Path.Combine(destination, "video.mp4"));
+                    File.Replace(Path.Combine(stage, ManifestName), Path.Combine(destination, ManifestName), null);
+                    if (InspectTrim(destination, key).State != InspectionState.Verified) return PublishResult.Failed;
+                }
+                finally
+                {
+                    _cache.TryRemove(key, out _);
+                    BumpUsageRevision();
+                }
+                return PublishResult.Published;
+            }
+            Directory.Move(stage, destination);
+            _cache.TryRemove(key, out _);
+            BumpUsageRevision();
+            return PublishResult.Published;
+        }
+    }
+
+    private static AssetInspection InspectTrim(string folder, string key)
+    {
+        try
+        {
+            if (!ManagedEntryExists(folder, directory: true)) return new AssetInspection(InspectionState.Missing);
+            // Refuse linked entries even if they do not participate in playback.
+            if (Directory.EnumerateFileSystemEntries(folder)
+                .Any(path => (File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0))
+                throw new IOException("The trim folder contains a link.");
+            var manifestPath = Path.Combine(folder, ManifestName);
+            var mediaPath = Path.Combine(folder, "video.mp4");
+            if (!ManagedEntryExists(manifestPath))
+                return new AssetInspection(InspectionState.Mismatch, Detail: "Missing trim manifest.");
+            var json = JObject.Parse(File.ReadAllText(manifestPath));
+            var manifest = json.ToObject<AssetManifest>();
+            var spec = TrimSpecConverter.Parse(json["trim"]);
+            var data = json["trim"] as JObject;
+            if (manifest?.Source is not { IsValid: true } identity || !spec.IsValid || data == null ||
+                data["version"]?.Type != JTokenType.Integer || (long?)data["version"] != 1)
+                return new AssetInspection(InspectionState.Mismatch, Detail: "Invalid trim manifest.");
+            var source = VideoSource.Parse(new VideoConfig { videoID = identity.Id, videoUrl = identity.Url },
+                null, LocalBase.Binding);
+            if (source.AssetKey is not { } parent || (string?)data["parent"] != parent || !identity.Matches(source) ||
+                key != TrimRanges.Key(parent, spec.Keep))
+                return new AssetInspection(InspectionState.Mismatch, Detail: "Trim manifest differs from the key.");
+            var original = data["originalDurationMs"];
+            if (original != null && original.Type != JTokenType.Null &&
+                (original.Type != JTokenType.Integer || (long?)original <= 0))
+                return new AssetInspection(InspectionState.Mismatch, Detail: "Invalid original duration.");
+            if (data["encoder"]?.Type != JTokenType.String || string.IsNullOrEmpty((string?)data["encoder"]))
+                return new AssetInspection(InspectionState.Mismatch, Detail: "Missing trim encoder.");
+            var trim = new TrimAsset(parent, spec, (long?)original, (string)data["encoder"]!);
+            if (!ManagedEntryExists(mediaPath))
+                return new AssetInspection(InspectionState.ManifestOnly,
+                    new LibraryAsset(key, source, manifest.Title, manifest.Author, manifest.Duration,
+                        new List<(Format, long, DateTime)>(), trim), "Missing trim video.");
+            var media = new FileInfo(mediaPath);
+            if (media.Length == 0) return new AssetInspection(InspectionState.Mismatch, Detail: "Empty trim video.");
+            return new AssetInspection(InspectionState.Verified,
+                new LibraryAsset(key, source, manifest.Title, manifest.Author, manifest.Duration,
+                    new List<(Format, long, DateTime)> { (Format.Mp4, media.Length, media.LastWriteTimeUtc) }, trim));
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or SecurityException or
+            JsonException or ArgumentException or InvalidCastException or OverflowException or FormatException)
+        {
+            return new AssetInspection(InspectionState.Unreadable, Detail: e.Message);
+        }
+    }
 
     internal static string? KeyFromMediaPath(string? path)
     {
@@ -280,6 +446,7 @@ internal sealed class AssetLibrary
     private AssetInspection Inspect(string key)
     {
         var folder = LibraryPaths.AssetDir(key);
+        if (IsTrimKey(key)) return InspectTrim(folder, key);
         try
         {
             // The library root may be mounted through a junction, but the managed entries may not be links.
@@ -442,6 +609,15 @@ internal sealed class AssetLibrary
     private FolderContents ReadFolder(string key)
     {
         var folder = LibraryPaths.AssetDir(key);
+        if (IsTrimKey(key))
+        {
+            var inspected = InspectTrim(folder, key);
+            return new FolderContents
+            {
+                Exists = inspected.State != InspectionState.Missing, Trim = inspected.Asset,
+                MediaMask = inspected.State == InspectionState.Verified ? 1 << (int)Format.Mp4 : 0
+            };
+        }
         try
         {
             var files = Directory.GetFiles(folder);

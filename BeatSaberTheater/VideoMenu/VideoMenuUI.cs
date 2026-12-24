@@ -271,6 +271,7 @@ public partial class VideoMenuUI : IInitializable, IDisposable
 
         _searchKeyboard.ClearOnOpen = false;
         _deleteVideoHint = _deleteVideoButton.GetComponent<HoverHint>();
+        InitializeTrim();
         _deleteConfigHint = _deleteButton.GetComponent<HoverHint>();
         _deleteVideoUnderline = _deleteVideoButton.transform.Find("Underline")?.GetComponent<Image>();
 
@@ -306,6 +307,7 @@ public partial class VideoMenuUI : IInitializable, IDisposable
 
     public void Dispose()
     {
+        DisposeTrim();
         CloseLibrary();
         CancelAutoSync();
         _gameplaySetup.RemoveTab("Theater");
@@ -439,12 +441,18 @@ public partial class VideoMenuUI : IInitializable, IDisposable
         var managed = playableFile && resolution?.Owner == MediaOwner.TheaterLegacy;
         var downloading = state == ResolveState.Downloading;
         var canDownload = state == ResolveState.Missing && _registry.LibrariesAvailable();
+        var trim = TrimSpec.EffectiveTrim(_currentVideo);
+        var parentState = UpdateTrimButtons(enabled, trim);
+        if (trim != null && state == ResolveState.Missing && parentState == AssetFolderState.Unverifiable)
+            canDownload = false;
 
         _previewButton.interactable = enabled && playableFile;
         _deleteVideoButton.gameObject.SetActive(!playableFile || resolution?.Owner != MediaOwner.Library);
         _deleteVideoButton.interactable = enabled && (managed || canDownload ||
             (downloading && _currentVideo?.DownloadState != DownloadState.Cancelled));
-        var label = playableFile ? "Delete Video" : downloading ? "Cancel" : "Download";
+        var label = playableFile ? "Delete Video" : downloading ? "Cancel" :
+            trim != null && state == ResolveState.Missing
+                ? parentState == AssetFolderState.Verified ? "Render trim" : "Download full video" : "Download";
         if (_deleteVideoButtonText.text != label) _deleteVideoButtonText.SetText(label);
         if (_deleteVideoUnderline != null)
             _deleteVideoUnderline.color = playableFile || downloading ? Color.grey
@@ -456,7 +464,8 @@ public partial class VideoMenuUI : IInitializable, IDisposable
             {
                 ResolveState.Present => managed ? "Delete this map's video file" : "Not managed by Theater yet",
                 ResolveState.Downloading => "Cancel the download",
-                ResolveState.Missing => "Download the video",
+                ResolveState.Missing => trim == null ? "Download the video" :
+                    parentState == AssetFolderState.Unverifiable ? TrimParentBlocked : label,
                 _ => resolution?.Message ?? ""
             };
         }
@@ -486,7 +495,7 @@ public partial class VideoMenuUI : IInitializable, IDisposable
         }
 
         // The Display view stays up until its Back button is pressed; it re-runs this when it closes
-        if (_displaySettingsOpen) return;
+        if (_displaySettingsOpen || _trimEditor != null) return;
 
         _searchOpen = false;
         _videoSearchResultsViewRect.gameObject.SetActive(false);
@@ -582,7 +591,8 @@ public partial class VideoMenuUI : IInitializable, IDisposable
                      _currentLevel != null && !VideoLoader.IsDlcSong(_currentLevel);
         _autoSyncButton.gameObject.SetActive(active);
         _autoSyncButton.interactable = active && _currentVideo?.DownloadState == DownloadState.Downloaded &&
-                                       _autoSyncCts == null;
+                                       _autoSyncCts == null && _trimOperation == null && _trimEditor == null;
+        if (_videoMenuActive) UpdateTrimButtons(true, TrimSpec.EffectiveTrim(_currentVideo));
         _autoSyncButtonText.text = _autoSyncCts != null ? "Syncing..." : "Auto sync";
     }
 
@@ -652,7 +662,9 @@ public partial class VideoMenuUI : IInitializable, IDisposable
                     cancelling ? Color.red : Color.yellow, Color.red);
                 break;
             case ResolveState.Missing:
-                if (video.Resolution.Message != null)
+                if (video.Resolution.IsTrimmed)
+                    _levelDetailMenu.SetText(video.Resolution.Message, null, Color.red);
+                else if (video.Resolution.Message != null)
                     _levelDetailMenu.SetText(video.Resolution.Message, "Retry", Color.red, Color.red);
                 else if (_difficultyData?.HasTheaterRequirement() == true)
                     _levelDetailMenu.SetText("Video required to play this map", "Download", Color.red, Color.green);
@@ -793,6 +805,8 @@ public partial class VideoMenuUI : IInitializable, IDisposable
             return;
         }
 
+        _trimParentChecked = false;
+        if (!_trimWriting && reason != SelectionChangeReason.JobEnded) CancelTrim("selection changed");
         CancelAutoSync();
         if (_deleteTicket != null) CloseDeleteVideoModal();
         if (_trashWipGeneration != null) CloseTrashWipModal();
@@ -834,6 +848,7 @@ public partial class VideoMenuUI : IInitializable, IDisposable
     public void StatusViewerDidEnable(object sender, EventArgs e)
     {
         _videoMenuActive = true;
+        _trimParentChecked = false;
         _playbackManager.StopPreview(false);
         SetupVideoDetails();
     }
@@ -842,6 +857,7 @@ public partial class VideoMenuUI : IInitializable, IDisposable
     {
         CancelAutoSync();
         _videoMenuActive = false;
+        CancelTrim("tab closed");
         CloseLibrary();
         _searchOpen = false;
         if (_videoSearchResultsViewRect != null) _videoSearchResultsViewRect.gameObject.SetActive(false);
@@ -863,14 +879,7 @@ public partial class VideoMenuUI : IInitializable, IDisposable
     }
 
     // Remember the starting offset and speed on the first sync change, so "Revert sync" can go back to them
-    private void RecordOriginalSync(VideoConfig video)
-    {
-        if (video.Kind is not (ConfigKind.User or ConfigKind.Authoring)) return;
-        var originalOffset = OffsetBaseline(video) ?? video.offset;
-        video.userSettings ??= new UserSettings();
-        video.userSettings.originalOffset ??= originalOffset;
-        video.userSettings.originalPlaybackSpeed ??= video.PlaybackSpeed;
-    }
+    private void RecordOriginalSync(VideoConfig video) => _selectionService.RecordOriginalSync(video);
 
     private void ApplyOffset(int offset)
     {
@@ -922,7 +931,7 @@ public partial class VideoMenuUI : IInitializable, IDisposable
         var generation = _searchGeneration;
         var title =
             $"[{TheaterFileHelpers.SecondsToString(result.Duration)}] {TheaterFileHelpers.FilterEmoji(result.Title)}";
-        // The subtext is rich text (EnsureRichTextSearchRows), so keep the uploader's name literal.
+        // The subtext is rich text (EnsureRichTextRows), so keep the uploader's name literal.
         var description = $"<noparse>{TheaterFileHelpers.FilterEmoji(result.Author)}</noparse>";
 
         try
@@ -971,7 +980,7 @@ public partial class VideoMenuUI : IInitializable, IDisposable
 
         _customListTableData.Data.Add(item);
         _rowResults.Add(result);
-        EnsureRichTextSearchRows();
+        EnsureRichTextRows(_customListTableData);
         _customListTableData.TableView.ReloadDataKeepingPosition();
 
         _downloadButton.interactable = _selectedCell != -1;
@@ -981,12 +990,12 @@ public partial class VideoMenuUI : IInitializable, IDisposable
 
     // BSML's list style reuses the game's song cell, whose subtext has rich text off, so the "In library" colour tag
     // printed as text. BSML sets the list's data source once, when the menu is built; wrapping it switches rich text on
-    // for every row the table asks for, including rows created later while scrolling.
-    private void EnsureRichTextSearchRows()
+    // for every row the table asks for, including rows created later while scrolling. Search and Library both use it.
+    private static void EnsureRichTextRows(CustomListTableData list)
     {
-        var table = _customListTableData.TableView;
+        var table = list.TableView;
         if (table.dataSource is not RichTextRows)
-            table.SetDataSource(new RichTextRows(_customListTableData), false);
+            table.SetDataSource(new RichTextRows(list), false);
     }
 
     private sealed class RichTextRows(CustomListTableData inner) : TableView.IDataSource
@@ -1034,6 +1043,9 @@ public partial class VideoMenuUI : IInitializable, IDisposable
         {
             case ResolveState.Downloading when video.DownloadState != DownloadState.Cancelled:
                 _selectionService.CancelDownloadForCurrent();
+                break;
+            case ResolveState.Missing when video.Resolution.IsTrimmed:
+                OnMissingTrimAction(video);
                 break;
             case ResolveState.Missing when _registry.LibrariesAvailable():
                 _selectionService.StartDownloadForCurrent();
@@ -1386,6 +1398,10 @@ public partial class VideoMenuUI : IInitializable, IDisposable
                 return;
             }
 
+            var shift = _currentVideo.Resolution.TrimShiftMs;
+            result.OffsetMs += shift;
+            foreach (var candidate in result.Candidates) candidate.OffsetMs += shift;
+
             var candidates = string.Join(", ", result.Candidates.Select(candidate =>
                 string.Format(CultureInfo.InvariantCulture, "{0:+0;-0;0} ms ({1:0.00})", candidate.OffsetMs, candidate.Score)));
             _loggingService.Info(string.Format(CultureInfo.InvariantCulture,
@@ -1563,7 +1579,7 @@ public partial class VideoMenuUI : IInitializable, IDisposable
         _autoSyncTriedIndex = i;
 
         var speed = _currentVideo.PlaybackSpeed;
-        var kickIn = offset < 0 ? (-offset / 1000f) / speed : 0f;
+        var kickIn = Math.Max(0, -_currentVideo.GetOffsetInSec(offset) / speed);
         var start = Math.Max(kickIn, i == 0 ? _autoSyncTryStart ?? 0f : 0f);
         if (_currentLevel != null && _currentLevel.songDuration > 0)
             start = Math.Min(start, Math.Max(0f, _currentLevel.songDuration - 10f));

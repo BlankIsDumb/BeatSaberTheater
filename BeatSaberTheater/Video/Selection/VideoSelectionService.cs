@@ -6,6 +6,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using BeatSaberTheater.Download;
 using BeatSaberTheater.Library;
+using BeatSaberTheater.Sync.Trim;
 using BeatSaberTheater.Util;
 using BeatSaberTheater.Video.Config;
 using IPA.Utilities.Async;
@@ -18,7 +19,10 @@ using Format = BeatSaberTheater.Settings.VideoFormats.Format;
 
 namespace BeatSaberTheater.Video.Selection;
 
-internal enum SelectionChangeReason { Selected, Rebuilt, FormatChanged, JobProgress, JobEnded, SearchSaved, Trashed, VideoDeleted, TurnedOff, TurnedOn, LibraryChosen }
+internal enum SelectionChangeReason { Selected, Rebuilt, FormatChanged, JobProgress, JobEnded, SearchSaved, Trashed, VideoDeleted, TurnedOff, TurnedOn, LibraryChosen, Trimmed, TrimRemoved }
+
+internal sealed record TrimTicket(int Generation, string Level, string Identity, Format Format,
+    ConfigKind Kind, string? Path, int Offset, float Speed, string? FileHash);
 
 internal sealed class DeleteVideoTicket
 {
@@ -194,6 +198,9 @@ internal sealed partial class VideoSelectionService : IInitializable, IDisposabl
         copy.Source = VideoSource.Parse(copy, layer.SourceDir, kind is ConfigKind.Mapper or ConfigKind.Authoring
             ? LocalBase.Map : LocalBase.Binding);
 
+        TrimSpec.WarnInvalid(copy.trim, layer.ConfigFile ?? layer.SourceDir, _log);
+        copy.trim = TrimSpec.EffectiveTrim(copy);
+        copy.SourceHasTrim = copy.trim != null;
         if (copy.IsOverlayBacked)
         {
             copy.SourceBaselineOffset = copy.userSettings?.originalOffset ?? copy.offset;
@@ -215,18 +222,7 @@ internal sealed partial class VideoSelectionService : IInitializable, IDisposabl
         var status = VideoOverlay.TryRead(path, out var overlay, _log);
         if (status == VideoOverlay.ReadStatus.Missing) return false;
 
-        if (overlay != null && !string.IsNullOrEmpty(overlay.sourceIdentity) &&
-            string.Equals(overlay.sourceIdentity, copy.Source.Identity, StringComparison.Ordinal))
-        {
-            // A switch-only overlay leaves the mapper's current sync settings in effect.
-            if (!overlay.offOnly)
-            {
-                copy.offset = overlay.offset;
-                copy.playbackSpeed = overlay.playbackSpeed;
-                (copy.userSettings ??= new UserSettings()).customOffset = overlay.customOffset;
-            }
-            return overlay.videoOff;
-        }
+        if (overlay?.Matches(copy) == true) return overlay.Apply(copy);
 
         _log.Info($"Ignored invalid video overlay: {path}");
         return false;
@@ -369,6 +365,137 @@ internal sealed partial class VideoSelectionService : IInitializable, IDisposabl
         Changed?.Invoke(Current, SelectionChangeReason.FormatChanged);
     }
 
+    internal TrimTicket? CaptureTrimTicket(bool withFileHash)
+    {
+        if (_disposed || CurrentLevel == null || Current is not { Source.Identity: { } identity } video)
+            return null;
+        var path = video.IsOverlayBacked && _bindingDir != null
+            ? Path.Combine(_bindingDir, VideoOverlay.FileName) : video.ConfigFilePath;
+        string? hash = null;
+        if (withFileHash && path != null)
+        {
+            try { hash = TrimFileHash(path); }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+            {
+                _log.Warn($"Couldn't read {path} for a trim action: {e.Message}");
+                return null;
+            }
+        }
+        return new TrimTicket(Generation, video.IsWipLevel ? _mapDir! : CurrentLevel.levelID, identity, _config.Format,
+            video.Kind, path, video.offset, video.PlaybackSpeed, hash);
+    }
+
+    // The bytes the ticket was taken against. A rewrite the watcher hasn't reported yet still changes them.
+    private static string? TrimFileHash(string path)
+    {
+        try { return AtomicFile.Sha256Hex(File.ReadAllBytes(path)); }
+        catch (Exception e) when (e is FileNotFoundException or DirectoryNotFoundException) { return null; }
+    }
+
+    // No file I/O: the modal polls call this.
+    internal bool TrimTicketMatches(TrimTicket ticket) =>
+        _debounce == null && CaptureTrimTicket(false) == ticket with { FileHash = null };
+
+    internal bool ApplyTrim(TrimTicket t, TrimSpec spec, int offsetMs, out string? error) =>
+        WriteTrim(t, spec, offsetMs, out error);
+
+    internal bool RemoveTrim(TrimTicket t, out string? error) => WriteTrim(t, null, t.Offset, out error);
+
+    private bool WriteTrim(TrimTicket ticket, TrimSpec? spec, int offset, out string? error)
+    {
+        if (!TrimTicketMatches(ticket) || Current is not { } video || ticket.Path == null)
+            return Refuse("trim change", SelectionChangedNote, out error);
+        try
+        {
+            if (TrimFileHash(ticket.Path) != ticket.FileHash) return Refuse("trim change", SelectionChangedNote, out error);
+            var json = ReadWipConfig(ticket.Path);
+            if (json == null && !video.IsOverlayBacked) return Refuse("trim change", SelectionChangedNote, out error);
+            if (video.IsOverlayBacked && (json == null ||
+                !string.Equals((string?)Property(json, "sourceIdentity")?.Value, ticket.Identity, StringComparison.Ordinal)))
+                json = new JObject();
+            json ??= new JObject();
+            SetProperty(json, "trim", spec);
+            if (video.IsOverlayBacked)
+            {
+                SetProperty(json, "sourceIdentity", ticket.Identity);
+                SetProperty(json, "trimCleared", spec == null && video.SourceHasTrim ? true : (bool?)null);
+                if (spec != null || video.SourceHasTrim && (bool?)Property(json, "offOnly")?.Value != false)
+                {
+                    SetProperty(json, "offset", offset);
+                    SetProperty(json, "playbackSpeed", ticket.Speed);
+                    SetProperty(json, "customOffset", spec != null || video.userSettings?.customOffset == true);
+                    SetProperty(json, "offOnly", false);
+                }
+                WriteBinding(VideoOverlay.FileName, Serialize(json));
+            }
+            else
+            {
+                if (spec != null)
+                {
+                    if (offset != ticket.Offset)
+                    {
+                        var settings = Property(json, "userSettings")?.Value as JObject ?? new JObject();
+                        var baseline = OriginalSync(video);
+                        if (Property(settings, "originalOffset")?.Value is null or { Type: JTokenType.Null })
+                            SetProperty(settings, "originalOffset", baseline.Offset);
+                        if (Property(settings, "originalPlaybackSpeed")?.Value is null or { Type: JTokenType.Null })
+                            SetProperty(settings, "originalPlaybackSpeed", baseline.Speed);
+                        SetProperty(json, "userSettings", settings);
+                    }
+                    SetProperty(json, "offset", offset);
+                }
+                if (video.Kind == ConfigKind.Authoring) WriteTracked(ticket.Path, Serialize(json));
+                else WriteBinding(Path.GetFileName(ticket.Path), Serialize(json));
+            }
+        }
+        catch (Exception e)
+        {
+            _log.Error(e);
+            return Refuse("trim change", "Couldn't save this map's trim. See the log.", out error);
+        }
+
+        // The atomic write is the commit. A refresh failure must not turn it into a reported write failure.
+        _library.BumpUsageRevision();
+        error = null;
+        try { Rebuild(spec == null ? SelectionChangeReason.TrimRemoved : SelectionChangeReason.Trimmed); }
+        catch (Exception e)
+        {
+            error = "Trim saved, but Theater couldn't refresh this map. See the log.";
+            _log.Error(e);
+        }
+        return true;
+    }
+
+    internal void RefreshTrimRepair(string key)
+    {
+        if (TrimSpec.EffectiveAssetKey(Current) == key) Rebuild(SelectionChangeReason.Trimmed);
+    }
+
+    internal void RecordOriginalSync(VideoConfig video)
+    {
+        if (video.Kind is not (ConfigKind.User or ConfigKind.Authoring)) return;
+        var baseline = OriginalSync(video);
+        video.userSettings ??= new UserSettings();
+        video.userSettings.originalOffset ??= baseline.Offset;
+        video.userSettings.originalPlaybackSpeed ??= baseline.Speed;
+    }
+
+    private (int Offset, float Speed) OriginalSync(VideoConfig video) =>
+        (video.userSettings?.originalOffset ??
+            (video.bundledConfig == true && CurrentLevel != null ? _loader.GetBundledConfigOffset(CurrentLevel) : null)
+            ?? video.offset, video.userSettings?.originalPlaybackSpeed ?? video.PlaybackSpeed);
+
+    private static JProperty? Property(JObject json, string name) =>
+        json.Property(name, StringComparison.OrdinalIgnoreCase);
+
+    private static void SetProperty(JObject json, string name, object? value)
+    {
+        foreach (var property in json.Properties().Where(p =>
+                     string.Equals(p.Name, name, StringComparison.OrdinalIgnoreCase)).ToArray())
+            property.Remove();
+        if (value != null) json[name] = JToken.FromObject(value);
+    }
+
     public bool SaveSync(out string? error)
     {
         error = null;
@@ -387,7 +514,9 @@ internal sealed partial class VideoSelectionService : IInitializable, IDisposabl
                 var overlay = new VideoOverlay
                 {
                     sourceIdentity = identity, offset = video.offset, playbackSpeed = video.PlaybackSpeed,
-                    customOffset = video.userSettings?.customOffset == true
+                    customOffset = video.userSettings?.customOffset == true,
+                    trim = video.OverlayTrimMode == OverlayTrimMode.Replace ? TrimSpec.EffectiveTrim(video) : null,
+                    trimCleared = video.OverlayTrimMode == OverlayTrimMode.Clear
                 };
                 WriteBinding(VideoOverlay.FileName, Serialize(overlay));
                 video.BindingDir = _bindingDir;
@@ -427,10 +556,11 @@ internal sealed partial class VideoSelectionService : IInitializable, IDisposabl
             title = asset.Title,
             author = asset.Author,
             duration = asset.Duration ?? 0,
-            offset = 0,
+            offset = asset.Trim == null ? 0 : (int)asset.Trim.Spec.Keep[0].StartMs,
+            trim = asset.Trim?.Spec,
             playbackSpeed = 1f
         };
-        if (VideoSource.Parse(chosen, null, LocalBase.Binding).AssetKey != asset.Key)
+        if (VideoSource.Parse(chosen, null, LocalBase.Binding).AssetKey != (asset.Trim?.Parent ?? asset.Key))
         {
             _log.Warn($"Library choice source mismatch: {asset.Key}");
             return Refuse("library choice", "This library folder doesn't match its video. See the log.", out error);
@@ -441,16 +571,21 @@ internal sealed partial class VideoSelectionService : IInitializable, IDisposabl
 
     private bool SaveChoice(VideoConfig chosen, SelectionChangeReason reason, out string? error)
     {
-        var key = VideoSource.Parse(chosen, null, LocalBase.Binding).AssetKey;
-        if (key != null && Current?.Source.AssetKey == key)
+        chosen.Source = VideoSource.Parse(chosen, null, LocalBase.Binding);
+        var key = TrimSpec.EffectiveAssetKey(chosen);
+        if (key != null && TrimSpec.EffectiveAssetKey(Current) == key)
             return Refuse("video choice", "This map already uses this video.", out error);
         if (key != null && _registry.IsDeleteReserved(key))
             return Refuse("video choice", "This video is being deleted or imported.", out error);
         if (!_config.TheaterActive || (_authoring ? _mapDir == null : _bindingDir == null))
             return Refuse("video choice", "No map or editor folder is selected.", out error);
-        if (!_authoring && key != null && (Current is { Kind: ConfigKind.User } || IsTurnedOff) &&
-            OwnLayerSource() is { AssetKey: { } ownKey, Identity: { } ownIdentity } && ownKey == key)
-            return ReturnToOwnVideo(ownIdentity, reason, out error);
+        if (!_authoring && key != null && TrimSpec.EffectiveTrim(chosen) == null &&
+            (Current is { Kind: ConfigKind.User } || IsTurnedOff || TrimSpec.EffectiveTrim(Current) != null))
+        {
+            var own = OwnLayerSource(out var ownTrim);
+            if (own?.AssetKey == key && own.Identity is { } identity)
+                return ReturnToOwnVideo(identity, ownTrim, reason, out error);
+        }
 
         try
         {
@@ -492,7 +627,7 @@ internal sealed partial class VideoSelectionService : IInitializable, IDisposabl
         }
 
         Rebuild(reason, false);
-        if (Current?.Resolution.State == ResolveState.Missing)
+        if (Current?.Resolution is { State: ResolveState.Missing, IsTrimmed: false })
         {
             StartJob(Current);
             ResolveCurrent();
@@ -506,18 +641,20 @@ internal sealed partial class VideoSelectionService : IInitializable, IDisposabl
     }
 
     // The map's own video as Trash would reveal it: mapper, then playlist, then bundled.
-    private VideoSource? OwnLayerSource()
+    private VideoSource? OwnLayerSource(out bool hasTrim)
     {
+        hasTrim = false;
         var own = LayerReader.Read(_loader, false, _mapDir, _bindingDir, CurrentLevel, _playlistWrapper, quiet: true,
             skipUserLayer: true);
         if (own.Config is not { } config) return null;
+        hasTrim = TrimSpec.EffectiveTrim(config) != null;
         return VideoSource.Parse(config, own.SourceDir, own.Kind == ConfigKind.Mapper ? LocalBase.Map : LocalBase.Binding);
     }
 
     // Choosing the map's own video goes back to it instead of saving a new choice at 0 ms, so the overlay's sync
     // override (or the source's own sync) keeps applying, along with later mapper sync updates. Equivalent to Trash
     // plus Turn back on.
-    private bool ReturnToOwnVideo(string identity, SelectionChangeReason reason, out string? error)
+    private bool ReturnToOwnVideo(string identity, bool ownTrim, SelectionChangeReason reason, out string? error)
     {
         const string failedNote = "Couldn't save your video choice. See the log.";
         if (_debounce != null) return Refuse("video choice", SelectionChangedNote, out error);
@@ -531,8 +668,28 @@ internal sealed partial class VideoSelectionService : IInitializable, IDisposabl
             if (VideoOverlay.TryRead(path, out var overlay, _log) == VideoOverlay.ReadStatus.Failed)
                 return Refuse("video choice", UnreadableOverlayNote, out error);
 
+            var ownCurrent = Current is { IsOverlayBacked: true } ? Current : TurnedOff;
+            if (ownTrim || overlay is { offOnly: false, trim: { IsValid: true } } && overlay.sourceIdentity == identity)
+            {
+                var same = overlay?.sourceIdentity == identity;
+                var json = same ? ReadWipConfig(path) ?? new JObject() : new JObject();
+                SetProperty(json, "sourceIdentity", identity);
+                SetProperty(json, "trim", null);
+                SetProperty(json, "trimCleared", ownTrim ? true : (bool?)null);
+                SetProperty(json, "videoOff", false);
+                if (!same || overlay!.offOnly)
+                {
+                    var own = LayerReader.Read(_loader, false, _mapDir, _bindingDir, CurrentLevel, _playlistWrapper,
+                        quiet: true, skipUserLayer: true).Config;
+                    SetProperty(json, "offset", ownCurrent?.offset ?? own?.offset ?? 0);
+                    SetProperty(json, "playbackSpeed", ownCurrent?.PlaybackSpeed ?? own?.PlaybackSpeed ?? 1f);
+                    SetProperty(json, "customOffset", ownCurrent?.userSettings?.customOffset == true);
+                }
+                SetProperty(json, "offOnly", false);
+                WriteBinding(VideoOverlay.FileName, Serialize(json));
+            }
             // Clear the off switch first: the overlay keeps its folder from being removed with the user config.
-            if (overlay is { videoOff: true } && overlay.sourceIdentity == identity)
+            else if (overlay is { videoOff: true } && overlay.sourceIdentity == identity)
             {
                 if (overlay.offOnly)
                 {
@@ -561,7 +718,7 @@ internal sealed partial class VideoSelectionService : IInitializable, IDisposabl
         _log.Info($"Video choice for {CurrentLevel?.levelID} is the map's own video ({identity}); returning to it " +
                   $"({failures.Count} failures)");
         Rebuild(reason, false);
-        if (Current?.Resolution.State == ResolveState.Missing)
+        if (Current?.Resolution is { State: ResolveState.Missing, IsTrimmed: false })
         {
             StartJob(Current);
             ResolveCurrent();
@@ -593,7 +750,8 @@ internal sealed partial class VideoSelectionService : IInitializable, IDisposabl
         Set("title", chosen.title);
         Set("author", chosen.author);
         Set("duration", chosen.duration);
-        Set("offset", 0);
+        Set("offset", chosen.offset);
+        Set("trim", chosen.trim);
         Set("playbackSpeed", 1f);
         Set("configByMapper", true);
         foreach (var property in new[] { "videoFile", "downloadedFormats", "endVideoAt", "loop", "userSettings" })
@@ -809,6 +967,13 @@ internal sealed partial class VideoSelectionService : IInitializable, IDisposabl
             return false;
         }
 
+        if (LibraryMutationGate.Trimming)
+        {
+            note = LibraryMutationGate.TrimmingNote;
+            _log.Info($"Refused Delete Video for {ticket.Path}. {note}");
+            return false;
+        }
+
         if (_registry.IsImportPath(ticket.Path) ||
             (video.Source.AssetKey is { } key && _registry.IsDeleteReserved(key)) || LibraryMutationGate.Importing)
         {
@@ -851,7 +1016,7 @@ internal sealed partial class VideoSelectionService : IInitializable, IDisposabl
     internal ISet<string> GetLibraryProtectedKeys()
     {
         var keys = new HashSet<string>(StringComparer.Ordinal);
-        if (Current?.Source.AssetKey is { } sourceKey) keys.Add(sourceKey);
+        if (TrimSpec.EffectiveAssetKey(Current) is { } sourceKey) keys.Add(sourceKey);
         if (AssetLibrary.KeyFromMediaPath(Current?.ResolvedPath) is { } pathKey) keys.Add(pathKey);
         // Any running or queued download is covered by the registry's busy check, even after changing maps.
         return keys;
@@ -874,7 +1039,8 @@ internal sealed partial class VideoSelectionService : IInitializable, IDisposabl
         const LibraryMutationGate.Kind deletion = LibraryMutationGate.Kind.LibraryDelete;
         if (!LibraryMutationGate.TryEnter(deletion))
         {
-            RefuseAll("An import is running. Try again after it finishes.");
+            RefuseAll(LibraryMutationGate.Trimming ? LibraryMutationGate.TrimmingNote :
+                "An import is running. Try again after it finishes.");
             return;
         }
 
@@ -1011,6 +1177,15 @@ internal sealed partial class VideoSelectionService : IInitializable, IDisposabl
 
     private void StartJob(VideoConfig video) => _registry.Start(video.Source, _config.Format, _config.QualityMode,
         new AssetMetadata(video.title, video.author, video.duration));
+
+    internal void StartParentDownload()
+    {
+        if (Current is not { Source.AssetKey: not null } video) return;
+        _registry.Start(video.Source, Format.Mp4, _config.QualityMode,
+            new AssetMetadata(video.title, video.author, video.duration));
+        ResolveCurrent();
+        Changed?.Invoke(Current, SelectionChangeReason.JobProgress);
+    }
 
     public void CancelDownloadForCurrent()
     {

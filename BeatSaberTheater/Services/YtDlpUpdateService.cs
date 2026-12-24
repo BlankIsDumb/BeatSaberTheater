@@ -176,25 +176,38 @@ public class YtDlpUpdateService : IInitializable
         }
     }
 
+    private static string ReadFfmpegVersion(string ffmpegPath)
+    {
+        using var process = new Process
+        {
+            StartInfo = new ProcessStartInfo
+            {
+                FileName = ffmpegPath,
+                Arguments = "-version",
+                RedirectStandardOutput = true,
+                UseShellExecute = false,
+                CreateNoWindow = true
+            }
+        };
+        process.Start();
+        var output = process.StandardOutput.ReadToEnd();
+        process.WaitForExit();
+        return output;
+    }
+
+    private static Version? ParseFfmpegVersion(string output)
+    {
+        var match = Regex.Match(output, @"ffmpeg version n?(\d+)\.(\d+)(?:\.(\d+))?");
+        if (!match.Success) return null;
+        var patch = match.Groups[3].Success ? int.Parse(match.Groups[3].Value) : 0;
+        return new Version(int.Parse(match.Groups[1].Value), int.Parse(match.Groups[2].Value), patch);
+    }
+
     private bool IsFfmpegWorking(string ffmpegPath)
     {
         try
         {
-            var process = new Process
-            {
-                StartInfo = new ProcessStartInfo
-                {
-                    FileName = ffmpegPath,
-                    Arguments = "-version",
-                    RedirectStandardOutput = true,
-                    UseShellExecute = false,
-                    CreateNoWindow = true
-                }
-            };
-            process.Start();
-            var output = process.StandardOutput.ReadToEnd();
-            process.WaitForExit();
-            return Regex.IsMatch(output, "ffmpeg version .*?Copyright", RegexOptions.Singleline);
+            return Regex.IsMatch(ReadFfmpegVersion(ffmpegPath), "ffmpeg version .*?Copyright", RegexOptions.Singleline);
         }
         catch (Exception ex)
         {
@@ -234,6 +247,39 @@ public class YtDlpUpdateService : IInitializable
         _loggingService.Info("Copied ffmpeg.exe to Theater directory");
     }
 
+    // BSManager updates the ffmpeg in the base library path. Theater's own copy follows it when that one is newer.
+    private void RefreshFfmpeg(string own, string source)
+    {
+        var replacement = own + ".new";
+        try
+        {
+            var ownFile = new FileInfo(own);
+            var sourceFile = new FileInfo(source);
+            if (!ownFile.Exists || !sourceFile.Exists) return;
+            // File.Copy keeps the write time, so an up-to-date copy needs no process.
+            if (ownFile.Length == sourceFile.Length && ownFile.LastWriteTimeUtc == sourceFile.LastWriteTimeUtc) return;
+
+            var current = ParseFfmpegVersion(ReadFfmpegVersion(own));
+            var available = ParseFfmpegVersion(ReadFfmpegVersion(source));
+            if (current == null || available == null || available <= current) return;
+
+            File.Copy(source, replacement, true);
+            if (ParseFfmpegVersion(ReadFfmpegVersion(replacement)) != available)
+                throw new IOException("the copied ffmpeg.exe doesn't report the expected version");
+            File.Replace(replacement, own, null);
+            _loggingService.Info($"Updated Theater's ffmpeg from {current} to {available}");
+        }
+        catch (Exception ex)
+        {
+            _loggingService.Warn($"Could not update Theater's ffmpeg, retrying at the next launch: {ex.Message}");
+        }
+        finally
+        {
+            try { File.Delete(replacement); }
+            catch (Exception ex) { _loggingService.Warn($"Could not delete '{replacement}': {ex.Message}"); }
+        }
+    }
+
     public void Initialize()
     {
         // Start non-blocking update check
@@ -245,6 +291,9 @@ public class YtDlpUpdateService : IInitializable
         try
         {
             EnsureFfmpegPresent();
+            var own = Path.Combine(TheaterFileHelpers.TheaterLibsPath, "ffmpeg.exe");
+            var source = Path.Combine(UnityGame.LibraryPath, "ffmpeg.exe");
+            await Task.Run(() => RefreshFfmpeg(own, source));
             var tasks = new List<Task> { CheckAndDownloadDeno() };
             if (await CheckForUpdate())
             {

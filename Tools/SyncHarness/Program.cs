@@ -27,7 +27,7 @@ internal static class Program
         try
         {
             if (args.Length == 0)
-                throw new ArgumentException("Choose a command: analyze, scan, synthetic, or listen.");
+                throw new ArgumentException("Choose a command: analyze, scan, synthetic, listen, trim, trim-edges or trim-cross.");
 
             var options = ParseOptions(args);
             var game = Get(options, "--game") ?? typeof(Program).Assembly
@@ -42,6 +42,14 @@ internal static class Program
                         Require(options, "--video"), speed, token).ConfigureAwait(false);
                     Report.PrintAnalysis(result);
                     break;
+                case "trim":
+                    return await Trim.RunAsync(ffmpeg, Require(options, "--song"), Require(options, "--video"),
+                        speed, Get(options, "--render"), Get(options, "--encoder") ?? "auto", token);
+                case "trim-cross":
+                    return await Trim.CrossAsync(ffmpeg, Require(options, "--other"), Require(options, "--song"),
+                        Require(options, "--video"), token);
+                case "trim-edges":
+                    return await Trim.EdgesAsync(ffmpeg, Require(options, "--out"), token);
                 case "scan":
                     await Scan.RunAsync(game, ffmpeg, Get(options, "--only"), Get(options, "--listen"),
                         options.ContainsKey("--mix"), token).ConfigureAwait(false);
@@ -86,6 +94,9 @@ internal static class Program
         var allowed = args[0] switch
         {
             "analyze" => new[] { "--song", "--video", "--speed" },
+            "trim" => new[] { "--song", "--video", "--speed", "--render", "--encoder" },
+            "trim-edges" => new[] { "--out" },
+            "trim-cross" => new[] { "--song", "--video", "--other" },
             "scan" => new[] { "--only", "--listen", "--mix" },
             "synthetic" => new[] { "--song", "--other", "--out" },
             "listen" => new[] { "--song", "--video", "--offset", "--speed", "--out", "--mix", "--start", "--length" },

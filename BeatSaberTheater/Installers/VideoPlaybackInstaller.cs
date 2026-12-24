@@ -29,6 +29,8 @@ internal class VideoPlaybackInstaller : Installer
         // Playback Dependencies
         Container.BindInterfacesAndSelfTo<VideoLoader>().AsSingle();
         Container.Bind<AssetLibrary>().AsSingle();
+        Container.Bind<TrimFfmpeg>().AsSingle();
+        Container.Bind<TrimRenderer>().AsSingle();
         Container.BindInterfacesAndSelfTo<DownloadRegistry>().AsSingle();
         Container.BindInterfacesAndSelfTo<VideoSelectionService>().AsSingle();
         Container.Bind<LibraryCatalog>().AsSingle();

@@ -30,7 +30,10 @@ public class VideoConfig
     public bool? forceEnvironmentModifications;
     public bool? loop;
     public bool? mergePropGroups;
-    public int offset; //ms
+    public int offset; //ms, on the original video timeline
+    [JsonProperty(NullValueHandling = NullValueHandling.Ignore)] public TrimSpec? trim;
+    [JsonIgnore] internal OverlayTrimMode OverlayTrimMode;
+    [JsonIgnore] internal bool SourceHasTrim;
     public float? playbackSpeed; // multiplier, 1 = normal speed
     public float? screenHeight;
     public float? screenCurvature;
@@ -115,7 +118,15 @@ public class VideoConfig
 
     public float GetOffsetInSec()
     {
-        return offset / 1000f;
+        return GetOffsetInSec(offset);
+    }
+
+    internal float GetOffsetInSec(int storedOffset) =>
+        (float)((storedOffset - (double)Resolution.TrimShiftMs) / 1000);
+
+    internal float? GetPlaybackEnd()
+    {
+        return Resolution.IsTrimmed ? null : endVideoAt;
     }
 
 }

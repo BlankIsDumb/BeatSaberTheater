@@ -10,6 +10,29 @@ internal static class MediaResolver
 {
     public static Resolution Resolve(VideoConfig effective, Format format, AssetLibrary library, DownloadRegistry registry)
     {
+        if (effective.Source.AssetKey is { } parent && TrimSpec.EffectiveTrim(effective) is { } trim)
+        {
+            if (format != Format.Mp4)
+                return new Resolution(ResolveState.Unsupported, format, message: "Trimmed videos need the MP4 format", isTrimmed: true);
+            var trimKey = TrimSpec.EffectiveAssetKey(effective)!;
+            switch (library.GetTrimState(effective.Source, trimKey, trim))
+            {
+                case AssetFolderState.Verified:
+                    return new Resolution(ResolveState.Present, format, LibraryPaths.AssetMediaPath(trimKey, format),
+                        MediaOwner.Library, trimShiftMs: (int)trim.Keep[0].StartMs, isTrimmed: true);
+                case AssetFolderState.Unverifiable:
+                    return new Resolution(ResolveState.Blocked, format, message: AssetLibrary.BlockedMessage, isTrimmed: true);
+                case AssetFolderState.Empty:
+                    // A matching manifest whose video is gone: Missing, like Absent, so Render trim can restore it.
+                    break;
+            }
+            if (registry.TryGetJob(parent, format, out _))
+                return new Resolution(ResolveState.Downloading, format, isTrimmed: true);
+            var present = library.TrimParent(effective.Source, out _) == AssetFolderState.Verified;
+            return new Resolution(ResolveState.Missing, format, message: present
+                ? "Trimmed video missing. Render it again." : "Trimmed video missing. Download the full video first.",
+                isTrimmed: true);
+        }
         if (ExplicitMediaPath(effective, format) is { } path) return ExplicitMedia(path, format);
 
         var source = effective.Source;

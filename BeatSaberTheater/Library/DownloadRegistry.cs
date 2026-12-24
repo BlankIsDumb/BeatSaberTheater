@@ -34,6 +34,8 @@ internal sealed class DownloadRegistry : YoutubeDLServiceBase, IDisposable
     private readonly ConcurrentDictionary<(string, Format), DownloadJob> _jobs = new();
     private readonly ConcurrentDictionary<(string, Format), string> _errors = new();
     private readonly ConcurrentDictionary<string, byte> _deleting = new(StringComparer.Ordinal);
+    // Reservations survive an App container replacement while a render drains its worker.
+    private static readonly ConcurrentDictionary<string, byte> RenderKeys = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, byte> _importPaths = new(StringComparer.OrdinalIgnoreCase);
     private Task _startupCleanup = Task.CompletedTask;
     internal Task StartupCleanup => _startupCleanup;
@@ -94,7 +96,16 @@ internal sealed class DownloadRegistry : YoutubeDLServiceBase, IDisposable
 
     // Start and delete admission both run on the main thread. The worker can only remove completed jobs.
     internal bool IsKeyBusy(string key) =>
-        IsDeleteReserved(key) || _jobs.Any(entry => entry.Key.Item1 == key);
+        IsRenderReserved(key) || IsDeleteReserved(key) || _jobs.Any(entry => entry.Key.Item1 == key);
+
+    internal static bool IsRenderReserved(string key) => RenderKeys.ContainsKey(key);
+    internal bool TryReserveRender(string parentKey) => !IsKeyBusy(parentKey) && RenderKeys.TryAdd(parentKey, 0);
+    internal bool AttachRenderTarget(string key) => !IsKeyBusy(key) && RenderKeys.TryAdd(key, 0);
+    internal static void ReleaseRender(string parentKey, string? target)
+    {
+        if (target != null) RenderKeys.TryRemove(target, out _);
+        RenderKeys.TryRemove(parentKey, out _);
+    }
 
     internal bool TryReserveDelete(string key) => !IsKeyBusy(key) && _deleting.TryAdd(key, 0);
     internal void ReleaseDelete(string key) => _deleting.TryRemove(key, out _);
@@ -114,7 +125,8 @@ internal sealed class DownloadRegistry : YoutubeDLServiceBase, IDisposable
         }
 
         var id = (key, format);
-        var refusal = IsDeleteReserved(key) ? "the video is being deleted or imported"
+        var refusal = IsRenderReserved(key) ? LibraryMutationGate.TrimmingNote
+            : IsDeleteReserved(key) ? "the video is being deleted or imported"
             : !LibrariesAvailable() ? "required tools are missing"
             : _jobs.ContainsKey(id) ? "a job is already running"
             : _library.TryGetPresent(source, format, out _) ? "the format is already present"
